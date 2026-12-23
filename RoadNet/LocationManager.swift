@@ -20,6 +20,18 @@ final class LocationManager: NSObject, ObservableObject, CLLocationManagerDelega
         manager.startUpdatingLocation()
     }
 
+    /// 应用内导航跟随时提高定位精度与频率
+    func setNavigationMode(_ on: Bool) {
+        if on {
+            manager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
+            manager.distanceFilter = 5
+            manager.startUpdatingLocation()
+        } else {
+            manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+            manager.distanceFilter = kCLDistanceFilterNone
+        }
+    }
+
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         let status = manager.authorizationStatus
         authorized = (status == .authorizedWhenInUse || status == .authorizedAlways)
