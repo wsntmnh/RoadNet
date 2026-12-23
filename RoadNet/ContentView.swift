@@ -89,12 +89,20 @@ struct MapTab: View {
     @State private var showExits = true
     @State private var showServices = true
     @State private var showGas = true
-    @State private var route: NavRouteInfo?
+    @State private var routes: [NavRouteInfo] = []
+    @State private var selectedRouteIndex = 0
     @State private var planning = false
     @State private var navError: String?
     @State private var following = false
     @State private var pickingDestination = false
     @State private var showSteps = false
+    @State private var showNavSearch = false
+    @State private var lastReplanAt = Date.distantPast
+    @State private var replannedNotice = false
+
+    var route: NavRouteInfo? {
+        routes.indices.contains(selectedRouteIndex) ? routes[selectedRouteIndex] : routes.first
+    }
 
     var selectedRoad: Road? {
         guard let selectedID else { return nil }
@@ -151,16 +159,27 @@ struct MapTab: View {
                             Spacer()
                         }
                     }
-                    HStack(spacing: 8) {
+                    HStack(spacing: 10) {
+                        Button {
+                            showNavSearch = true
+                        } label: {
+                            Label("导航", systemImage: "location.north.line.fill")
+                                .font(.headline.bold())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 22)
+                                .padding(.vertical, 12)
+                                .background(Color.blue, in: Capsule())
+                                .shadow(radius: 4)
+                        }
                         Button {
                             pickingDestination.toggle()
                         } label: {
-                            Label(pickingDestination ? "点地图选目的地…" : "选目的地导航",
+                            Label(pickingDestination ? "点地图选目的地…" : "地图点选",
                                   systemImage: "flag.checkered")
-                                .font(.caption.bold())
+                                .font(.subheadline.bold())
                                 .foregroundStyle(pickingDestination ? Color.white : Color.primary)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 11)
                                 .background(pickingDestination ? Color.purple : Color.gray.opacity(0.25), in: Capsule())
                         }
                         Spacer()
@@ -168,6 +187,14 @@ struct MapTab: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.top, 8)
+
+                if following, let destination, let route, let coord = location.coordinate {
+                    let progress = NavPlanner.progress(route: route, current: coord)
+                    followingBanner(destination: destination, progress: progress)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 196)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                }
 
                 // 我的位置：回到当前位置
                 VStack {
@@ -208,18 +235,42 @@ struct MapTab: View {
                     pendingLocate = false
                     centerOn(coord)
                 }
-                if destination != nil, route == nil, !planning, location.coordinate != nil {
+                if destination != nil, routes.isEmpty, !planning, location.coordinate != nil {
                     planRoute()
+                }
+                // 应用内导航偏离路线自动重规划（60 秒冷却）
+                if following, !planning, let route, let coord = location.coordinate,
+                   Date().timeIntervalSince(lastReplanAt) > 60 {
+                    let progress = NavPlanner.progress(route: route, current: coord)
+                    if progress.offRouteMeters > 400, !progress.arrived {
+                        lastReplanAt = Date()
+                        replannedNotice = true
+                        planRoute()
+                    }
                 }
             }
             .onChange(of: destination?.id) { _, _ in
-                route = nil
+                routes = []
+                selectedRouteIndex = 0
                 navError = nil
                 following = false
+                replannedNotice = false
+                location.setNavigationMode(false)
                 if destination != nil {
                     location.request()
                     planRoute()
                 }
+            }
+            .sheet(isPresented: $showNavSearch) {
+                DestinationSearchView(location: location,
+                                      onPick: { dest in
+                                          showNavSearch = false
+                                          destination = dest
+                                      },
+                                      onPickOnMap: {
+                                          showNavSearch = false
+                                          pickingDestination = true
+                                      })
             }
             .sheet(isPresented: $showDetail) {
                 if let road = selectedRoad {
@@ -244,7 +295,17 @@ struct MapTab: View {
                             }
                             Section("分段指引") {
                                 ForEach(Array(route.steps.enumerated()), id: \.offset) { _, step in
-                                    Text(step)
+                                    HStack {
+                                        Text(step.instructions)
+                                        Spacer()
+                                        if step.distanceMeters >= 50 {
+                                            Text(step.distanceMeters >= 1000
+                                                 ? String(format: "%.1f 公里", step.distanceMeters / 1000)
+                                                 : "\(Int(step.distanceMeters)) 米")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -266,24 +327,13 @@ struct MapTab: View {
         navError = nil
         Task {
             do {
-                let info = try await NavPlanner.plan(from: coord, to: destination)
+                let infos = try await NavPlanner.plan(from: coord, to: destination)
                 await MainActor.run {
-                    route = info
+                    routes = infos
+                    selectedRouteIndex = 0
                     planning = false
-                    // 框住整条路线
-                    let coords = info.coordinates
-                    if let first = coords.first {
-                        var minLat = first.latitude, maxLat = first.latitude
-                        var minLon = first.longitude, maxLon = first.longitude
-                        for c in coords {
-                            minLat = min(minLat, c.latitude); maxLat = max(maxLat, c.latitude)
-                            minLon = min(minLon, c.longitude); maxLon = max(maxLon, c.longitude)
-                        }
-                        cameraCommand = CameraCommand(region: MKCoordinateRegion(
-                            center: CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2,
-                                                           longitude: (minLon + maxLon) / 2),
-                            span: MKCoordinateSpan(latitudeDelta: max(0.3, (maxLat - minLat) * 1.3),
-                                                   longitudeDelta: max(0.3, (maxLon - minLon) * 1.3))))
+                    if !following, let info = infos.first {
+                        frameRoute(info)
                     }
                 }
             } catch {
@@ -295,48 +345,180 @@ struct MapTab: View {
         }
     }
 
+    private func frameRoute(_ info: NavRouteInfo) {
+        let coords = info.coordinates
+        guard let first = coords.first else { return }
+        var minLat = first.latitude, maxLat = first.latitude
+        var minLon = first.longitude, maxLon = first.longitude
+        for c in coords {
+            minLat = min(minLat, c.latitude); maxLat = max(maxLat, c.latitude)
+            minLon = min(minLon, c.longitude); maxLon = max(maxLon, c.longitude)
+        }
+        cameraCommand = CameraCommand(region: MKCoordinateRegion(
+            center: CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2,
+                                           longitude: (minLon + maxLon) / 2),
+            span: MKCoordinateSpan(latitudeDelta: max(0.3, (maxLat - minLat) * 1.3),
+                                   longitudeDelta: max(0.3, (maxLon - minLon) * 1.3))))
+    }
+
+    private func startFollowing() {
+        following = true
+        location.request()
+        location.setNavigationMode(true)
+        if routes.isEmpty, !planning { planRoute() }
+    }
+
+    private func endNavigation() {
+        following = false
+        location.setNavigationMode(false)
+        destination = nil
+        routes = []
+        replannedNotice = false
+    }
+
+    /// 应用内导航顶部指引横幅：下一步 + 距离
+    private func followingBanner(destination: NavDestination, progress: NavProgress) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: progress.arrived ? "flag.checkered" : "arrow.turn.up.right")
+                .font(.title2.bold())
+                .foregroundStyle(.white)
+            VStack(alignment: .leading, spacing: 2) {
+                if progress.arrived {
+                    Text("已到达目的地附近").font(.headline).foregroundStyle(.white)
+                    Text(destination.name).font(.caption).foregroundStyle(.white.opacity(0.85))
+                } else {
+                    if let toNext = progress.distanceToNextMeters {
+                        Text(toNext >= 1000
+                             ? String(format: "%.1f 公里后", toNext / 1000)
+                             : "\(Int(toNext)) 米后")
+                            .font(.caption.bold())
+                            .foregroundStyle(.white.opacity(0.85))
+                    }
+                    Text(progress.nextInstruction ?? "沿路线行驶")
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                        .lineLimit(2)
+                }
+                if replannedNotice {
+                    Text("已偏离路线，已重新规划").font(.caption2).foregroundStyle(.yellow)
+                }
+            }
+            Spacer()
+        }
+        .padding(14)
+        .background(Color.blue.opacity(0.92), in: RoundedRectangle(cornerRadius: 16))
+        .shadow(radius: 4)
+    }
+
     private func navCard(_ destination: NavDestination) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Image(systemName: "flag.checkered").foregroundStyle(.purple)
-                Text(destination.name).font(.headline)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(destination.name).font(.headline).lineLimit(1)
+                    if !destination.subtitle.isEmpty {
+                        Text(destination.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
                 Spacer()
                 Button {
-                    self.destination = nil
-                    route = nil
+                    endNavigation()
                 } label: {
                     Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
                 }
             }
             if planning {
-                Text("正在规划驾车路线…").font(.subheadline).foregroundStyle(.secondary)
+                Text(routes.isEmpty ? "正在规划驾车路线…" : "正在重新规划路线…")
+                    .font(.subheadline).foregroundStyle(.secondary)
             } else if let route {
-                Text("驾车约 \(Int(route.distanceKm.rounded())) 公里 · 预计 \(route.etaMinutes) 分钟\(route.routeName.isEmpty ? "" : " · 途经 \(route.routeName)")")
-                    .font(.subheadline)
                 if following, let coord = location.coordinate {
-                    Text("距目的地直线约 \(Int(haversineKm(coord, destination.coordinate).rounded())) 公里（应用内跟随定位，无语音播报）")
+                    let progress = NavPlanner.progress(route: route, current: coord)
+                    let arrival = Date().addingTimeInterval(Double(progress.remainingMinutes) * 60)
+                    Text(progress.arrived
+                         ? "已到达目的地附近"
+                         : String(format: "剩余 %.0f 公里 · 约 %d 分钟 · 预计 %@ 到达",
+                                  progress.remainingKm, progress.remainingMinutes,
+                                  arrival.formatted(date: .omitted, time: .shortened)))
+                        .font(.subheadline.bold())
+                    Text("应用内跟随导航（无语音播报/车道级引导）")
                         .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text("驾车约 \(Int(route.distanceKm.rounded())) 公里 · 预计 \(route.etaMinutes) 分钟\(route.routeName.isEmpty ? "" : " · 途经 \(route.routeName)")")
+                        .font(.subheadline)
+                }
+                if routes.count > 1, !following {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(Array(routes.enumerated()), id: \.element.id) { index, option in
+                                Button {
+                                    selectedRouteIndex = index
+                                    frameRoute(option)
+                                } label: {
+                                    VStack(spacing: 1) {
+                                        Text("路线\(index + 1)").font(.caption.bold())
+                                        Text("\(Int(option.distanceKm.rounded())) 公里 · \(option.etaMinutes) 分钟")
+                                            .font(.caption2)
+                                        if !option.routeName.isEmpty {
+                                            Text(option.routeName).font(.caption2).lineLimit(1)
+                                        }
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .foregroundStyle(index == selectedRouteIndex ? Color.white : Color.primary)
+                                    .background(index == selectedRouteIndex ? Color.blue : Color.gray.opacity(0.2),
+                                                in: RoundedRectangle(cornerRadius: 10))
+                                }
+                            }
+                        }
+                    }
                 }
             } else if let navError {
                 Text(navError).font(.subheadline).foregroundStyle(.secondary)
             }
-            HStack(spacing: 10) {
-                Button("开始导航") {
-                    NavPlanner.openInSystemMaps(destination: destination)
+            if following {
+                HStack(spacing: 10) {
+                    Button(role: .destructive) {
+                        endNavigation()
+                    } label: {
+                        Label("结束导航", systemImage: "stop.circle.fill")
+                            .font(.headline.bold())
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(Color.red, in: RoundedRectangle(cornerRadius: 12))
+                    }
+                    if route != nil {
+                        Button("路线指引") { showSteps = true }
+                            .font(.subheadline.bold())
+                    }
+                }
+            } else {
+                Button {
+                    startFollowing()
+                } label: {
+                    Label("开始导航", systemImage: "location.north.line.fill")
+                        .font(.headline.bold())
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 13)
+                        .background(Color.blue, in: RoundedRectangle(cornerRadius: 12))
+                }
+                HStack(spacing: 14) {
+                    Button("系统地图导航") {
+                        NavPlanner.openInSystemMaps(destination: destination)
+                    }
+                    ForEach(NavPlanner.externalApps(destination: destination), id: \.name) { app in
+                        Button(app.name) { NavPlanner.openExternal(app.url) }
+                    }
+                    if route != nil {
+                        Button("路线指引") { showSteps = true }
+                    }
+                    if routes.isEmpty && !planning {
+                        Button("规划路线") { planRoute() }
+                    }
+                    Spacer()
                 }
                 .font(.subheadline.bold())
-                Button(following ? "停止跟随" : "跟随定位") {
-                    following.toggle()
-                }
-                .font(.subheadline.bold())
-                if route != nil {
-                    Button("路线指引") { showSteps = true }
-                        .font(.subheadline.bold())
-                }
-                if route == nil && !planning {
-                    Button("规划路线") { planRoute() }
-                        .font(.subheadline.bold())
-                }
             }
         }
         .padding(14)
@@ -415,8 +597,40 @@ struct MapTab: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            Button("查看详情") { showDetail = true }
-                .font(.subheadline.bold())
+            HStack(spacing: 10) {
+                Button {
+                    if let city = road.cities.first {
+                        destination = NavDestination(name: city.name,
+                                                     subtitle: "\(road.code) \(road.name) 起点",
+                                                     latitude: city.latitude,
+                                                     longitude: city.longitude)
+                    }
+                } label: {
+                    Label("导航到起点", systemImage: "location.north.line.fill")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(Color.blue, in: Capsule())
+                }
+                Button {
+                    if let city = road.cities.last {
+                        destination = NavDestination(name: city.name,
+                                                     subtitle: "\(road.code) \(road.name) 终点",
+                                                     latitude: city.latitude,
+                                                     longitude: city.longitude)
+                    }
+                } label: {
+                    Label("导航到终点", systemImage: "flag.checkered")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(Color.purple, in: Capsule())
+                }
+                Button("查看详情") { showDetail = true }
+                    .font(.subheadline.bold())
+            }
         }
         .padding(14)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
@@ -486,17 +700,21 @@ struct SearchTab: View {
                                             .foregroundStyle(.secondary)
                                     }
                                     Spacer()
-                                    Image(systemName: "map")
-                                        .foregroundStyle(.secondary)
+                                    Button {
+                                        onNavigate(NavDestination(name: item.poi.name,
+                                                                  subtitle: "\(item.poi.roadCode) \(item.poi.roadName) · \(item.poi.kind.rawValue)",
+                                                                  latitude: item.poi.latitude,
+                                                                  longitude: item.poi.longitude))
+                                    } label: {
+                                        Label("导航", systemImage: "location.north.line.fill")
+                                            .font(.caption.bold())
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(Color.blue, in: Capsule())
+                                    }
+                                    .buttonStyle(.borderless)
                                 }
-                            }
-                            .swipeActions {
-                                Button("导航") {
-                                    onNavigate(NavDestination(name: item.poi.name,
-                                                              latitude: item.poi.latitude,
-                                                              longitude: item.poi.longitude))
-                                }
-                                .tint(.purple)
                             }
                         }
                     }
@@ -595,7 +813,7 @@ struct RoadDetailView: View {
                                             in: Circle())
                             Text(city.name)
                             Spacer()
-                            Button("导航") {
+                            Button("导航到这里") {
                                 onNavigate(NavDestination(name: city.name,
                                                           latitude: city.latitude,
                                                           longitude: city.longitude))
@@ -620,7 +838,7 @@ struct RoadDetailView: View {
                                                 .foregroundStyle(.secondary)
                                         }
                                         Spacer()
-                                        Button("导航") {
+                                        Button("导航到这里") {
                                             onNavigate(NavDestination(name: poi.name,
                                                                       latitude: poi.latitude,
                                                                       longitude: poi.longitude))
@@ -655,7 +873,7 @@ struct AboutTab: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("全国公路网 1.2.0") {
+                Section("全国公路网 1.3.0") {
                     LabeledContent("高速公路", value: "\(RoadData.expressways.count) 条")
                     LabeledContent("普通国道", value: "\(RoadData.nationals.count) 条")
                     LabeledContent("高速出口", value: "\(POIData.count(.exit)) 个")
@@ -666,12 +884,141 @@ struct AboutTab: View {
                 Section("数据说明") {
                     Text("数据来源：国家高速公路网与普通国道网公开规划编号、线路名称与走向整理。线路走向取 OpenStreetMap 实际几何抽稀（覆盖 \(GeometryData.coveredCount) 条），无数据线路回退城市连线示意；里程为约数。出口按沿线主要城市整理，服务区为代表性服务区、位置按连线推算，加油站以服务区加油站为主，均为示意点位、无精确桩号。仅供参考，不作导航依据。")
                         .font(.subheadline)
-                    Text("导航：选目的地（城市/出口/服务区/加油站/地图点选）后 MapKit 规划驾车路线，可跳系统地图导航或应用内跟随定位（无语音播报）。实时路况、封路与收费信息不在本版范围。")
+                    Text("导航：地图页点大「导航」按钮搜目的地（地点/城市/出口/服务区/加油站/地图点选），多路线可选；开始导航为应用内跟随（下一步指引、剩余距离/预计到达、偏离自动重规划，无语音播报/车道级引导），也可跳系统地图/高德/百度导航（装了才显示）。实时路况、封路与收费信息不在本版范围。")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
             }
             .navigationTitle("关于")
+        }
+    }
+}
+
+// MARK: - 导航目的地搜索
+
+struct DestinationSearchView: View {
+    @ObservedObject var location: LocationManager
+    var onPick: (NavDestination) -> Void
+    var onPickOnMap: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @State private var places: [NavDestination] = []
+    @State private var searching = false
+
+    var builtIn: [NavDestination] {
+        NavPlanner.searchBuiltIn(query: query)
+    }
+
+    var nearbyPOIs: [(poi: RoadPOI, km: Double)] {
+        guard let coord = location.coordinate else { return [] }
+        return POIData.nearby(from: coord, limit: 8)
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Button {
+                        onPickOnMap()
+                    } label: {
+                        Label("在地图上点选目的地", systemImage: "mappin.and.ellipse")
+                            .font(.headline)
+                    }
+                }
+                if query.trimmingCharacters(in: .whitespaces).isEmpty {
+                    if !nearbyPOIs.isEmpty {
+                        Section("附近出口 / 服务区 / 加油站") {
+                            ForEach(nearbyPOIs, id: \.poi.id) { item in
+                                destinationRow(NavDestination(
+                                    name: item.poi.name,
+                                    subtitle: "\(item.poi.roadCode) \(item.poi.roadName) · \(item.poi.kind.rawValue) · 距您约 \(Int(item.km.rounded())) 公里",
+                                    latitude: item.poi.latitude,
+                                    longitude: item.poi.longitude),
+                                               systemImage: item.poi.kind.systemImage)
+                            }
+                        }
+                    }
+                    Section {
+                        Text("输入城市、地点、出口、服务区或加油站名称搜索目的地，如「郑州」「郑州服务区」。")
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    if searching {
+                        Section { Text("正在搜索地点…").foregroundStyle(.secondary) }
+                    }
+                    if !places.isEmpty {
+                        Section("地点") {
+                            ForEach(places) { dest in
+                                destinationRow(dest, systemImage: "mappin.circle.fill")
+                            }
+                        }
+                    }
+                    if !builtIn.isEmpty {
+                        Section("城市 / 出口 / 服务区 / 加油站") {
+                            ForEach(builtIn) { dest in
+                                destinationRow(dest, systemImage: "flag.checkered")
+                            }
+                        }
+                    }
+                    if !searching, places.isEmpty, builtIn.isEmpty {
+                        Section {
+                            Text("没有找到，换个名称试试，或用地图点选。")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("导航到哪里")
+            .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $query, prompt: "城市 / 地点 / 服务区 / 加油站")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+            }
+            .task(id: query) {
+                let q = query.trimmingCharacters(in: .whitespaces)
+                guard !q.isEmpty else {
+                    places = []
+                    searching = false
+                    return
+                }
+                searching = true
+                try? await Task.sleep(nanoseconds: 450_000_000)
+                if Task.isCancelled { return }
+                let found = await NavPlanner.searchPlaces(query: q, near: location.coordinate)
+                if !Task.isCancelled {
+                    places = found
+                    searching = false
+                }
+            }
+        }
+        .onAppear { location.request() }
+    }
+
+    private func destinationRow(_ dest: NavDestination, systemImage: String) -> some View {
+        Button {
+            onPick(dest)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: systemImage)
+                    .foregroundStyle(.blue)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(dest.name).foregroundStyle(.primary)
+                    if !dest.subtitle.isEmpty {
+                        Text(dest.subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                Label("导航", systemImage: "location.north.line.fill")
+                    .font(.caption.bold())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.blue, in: Capsule())
+            }
         }
     }
 }
