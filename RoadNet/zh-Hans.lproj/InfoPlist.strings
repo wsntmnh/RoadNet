@@ -1,0 +1,2 @@
+CFBundleDisplayName = "全国公路网";
+NSLocationWhenInUseUsageDescription = "在地图上显示您的位置，查看附近公路";
