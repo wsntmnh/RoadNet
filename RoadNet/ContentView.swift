@@ -5,12 +5,15 @@ import MapKit
 import CoreLocation
 
 enum RoadFilter: String, CaseIterable, Identifiable {
-    case all = "全部"
+    // 1.5.0：打开软件默认不显示、不加载全部道路，选了才显示/加载
+    case none = "不显示"
     case expressway = "高速"
     case national = "国道"
+    case all = "全部"
     var id: String { rawValue }
     func includes(_ road: Road) -> Bool {
         switch self {
+        case .none: return false
         case .all: return true
         case .expressway: return road.type == .expressway
         case .national: return road.type == .national
@@ -38,7 +41,6 @@ func regionFitting(_ road: Road) -> MKCoordinateRegion {
 
 struct ContentView: View {
     @StateObject private var location = LocationManager()
-    @State private var prewarmed = false
     @State private var tab = 0
     @State private var selectedID: String?
     @State private var destination: NavDestination?
@@ -67,15 +69,8 @@ struct ContentView: View {
                 .tag(2)
         }
         .onAppear {
+            // 1.5.0：打开不预热/不加载全部道路几何与点位，选了显示或选中一条才按需加载
             location.request()
-            if !prewarmed {
-                prewarmed = true
-                // 后台预热几何解码与点位生成，地图缩放/查询不再首帧卡顿
-                DispatchQueue.global(qos: .utility).async {
-                    GeometryData.prewarm()
-                    POIData.prewarm()
-                }
-            }
         }
     }
 }
@@ -86,7 +81,7 @@ struct MapTab: View {
     @ObservedObject var location: LocationManager
     @Binding var selectedID: String?
     @Binding var destination: NavDestination?
-    @State private var filter: RoadFilter = .all
+    @State private var filter: RoadFilter = .none
     @State private var cameraCommand: CameraCommand?
     @State private var showDetail = false
     @State private var pendingLocate = false
@@ -147,12 +142,21 @@ struct MapTab: View {
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
 
                     HStack(spacing: 14) {
-                        legend(color: Color(red: 0, green: 0.58, blue: 0.27), text: "高速公路 \(RoadData.expressways.count) 条")
-                        legend(color: Color(red: 0.83, green: 0.18, blue: 0.18), text: "普通国道 \(RoadData.nationals.count) 条")
-                        Spacer()
-                        Text("路形+编号牌")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                        if filter == .none, selectedRoad == nil {
+                            Text("道路未显示，选高速 / 国道 / 全部显示，或在查询里选一条")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else if filter == .none, let road = selectedRoad {
+                            Text("只显示选中公路：\(road.code) \(road.name)")
+                                .font(.caption)
+                        } else {
+                            legend(color: Color(red: 0, green: 0.58, blue: 0.27), text: "高速公路 \(RoadData.expressways.count) 条")
+                            legend(color: Color(red: 0.83, green: 0.18, blue: 0.18), text: "普通国道 \(RoadData.nationals.count) 条")
+                            Spacer()
+                            Text("路形+编号牌")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
@@ -770,7 +774,8 @@ struct SearchTab: View {
             }
             .safeAreaInset(edge: .top) {
                 Picker("类型", selection: $filter) {
-                    ForEach(RoadFilter.allCases) { f in
+                    // 查询列表不提供「不显示」，那是地图显示选择
+                    ForEach(RoadFilter.allCases.filter { $0 != .none }) { f in
                         Text(f.rawValue).tag(f)
                     }
                 }
@@ -897,13 +902,13 @@ struct AboutTab: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("全国公路网 1.4.0") {
+                Section("全国公路网 1.5.0") {
                     LabeledContent("高速公路", value: "\(RoadData.expressways.count) 条")
                     LabeledContent("普通国道", value: "\(RoadData.nationals.count) 条")
                     LabeledContent("高速出口", value: "\(POIData.count(.exit)) 个")
                     LabeledContent("服务区", value: "\(POIData.count(.service)) 个")
                     LabeledContent("加油站", value: "\(POIData.count(.gas)) 个")
-                    Text("地图按道路的样子显示全国高速公路（绿线绿牌）与普通国道（红线红牌）：贴合实际路形的粗线带白色描边，线宽随缩放变化，放大到街道级也贴合底图道路，沿线有编号牌；查询里选中一条公路，地图自动定位并高亮全程，标注起止点与途经城市，其余线路淡化；选中高速公路还显示沿线出口、服务区、加油站，图层可分别开关。查询页定位后列附近公路与附近出口/服务区/加油站。")
+                    Text("打开软件默认不显示、不加载全部道路，地图是干净底图；顶部选高速/国道/全部才显示对应道路，选不显示回到干净底图，在查询里选中一条只显示该条。地图按道路的样子显示全国高速公路（绿线绿牌）与普通国道（红线红牌）：贴合实际路形的粗线带白色描边，线宽随缩放变化，放大到街道级也贴合底图道路，沿线有编号牌；查询里选中一条公路，地图自动定位并高亮全程，标注起止点与途经城市，其余线路淡化；选中高速公路还显示沿线出口、服务区、加油站，图层可分别开关。查询页定位后列附近公路与附近出口/服务区/加油站。")
                 }
                 Section("数据说明") {
                     Text("数据来源：国家高速公路网与普通国道网公开规划编号、线路名称与走向整理。线路走向取 OpenStreetMap 实际几何抽稀（覆盖 \(GeometryData.coveredCount) 条），无数据线路回退城市连线示意；里程为约数。出口按沿线主要城市整理，服务区为代表性服务区、位置按连线推算，加油站以服务区加油站为主，均为示意点位、无精确桩号。仅供参考，不作导航依据。")
