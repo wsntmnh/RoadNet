@@ -1,6 +1,6 @@
 全国公路网 RoadNet — iOS 全国公路网地图+查询
 
-版本：1.0.0 (build 1) 正式版
+版本：1.1.0 (build 2) 正式版
 Bundle ID：com.shidongliang.roadnet
 显示名：全国公路网
 最低 iOS 17
@@ -11,3 +11,5 @@ Bundle ID：com.shidongliang.roadnet
 数据为公开规划整理，城市连线示意，仅供参考。
 
 安装：未签名 IPA，用 Sideloadly / AltStore 以 Apple ID 自签安装。
+
+1.1.0：实际走向几何（OpenStreetMap 抽稀）；高速出口/服务区/加油站图层与详情、附近点位；导航（MapKit 规划、跳系统地图/应用内跟随）。
