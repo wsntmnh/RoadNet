@@ -34,6 +34,10 @@ struct NavRouteInfo: Identifiable {
     let coordinates: [CLLocationCoordinate2D]
     let steps: [NavStepInfo]
     let notices: [String]
+    /// 规划时预计算：每个折线点的累计里程（米），进度计算不再逐次全量重算
+    let cumulativeMeters: [Double]
+    /// 规划时预计算：每个分步起点在路线上的沿程位置（米），与 steps 一一对应
+    let stepAlongMeters: [Double?]
 }
 
 /// 应用内导航进度（按当前位置投影到路线折线计算）
@@ -61,18 +65,41 @@ enum NavPlanner {
                           userInfo: [NSLocalizedDescriptionKey: "没有找到驾车路线"])
         }
         return response.routes.map { route in
-            NavRouteInfo(
+            let coords = coordinates(of: route.polyline)
+            let steps = route.steps.compactMap { step -> NavStepInfo? in
+                guard !step.instructions.isEmpty else { return nil }
+                return NavStepInfo(instructions: step.instructions,
+                                   distanceMeters: step.distance,
+                                   coordinate: coordinates(of: step.polyline).first)
+            }
+            // 累计里程与分步沿程位置只在规划时算一次
+            var cumulative: [Double] = [0]
+            cumulative.reserveCapacity(coords.count)
+            for i in 1..<max(coords.count, 1) {
+                cumulative.append(cumulative[i - 1] + haversineKm(coords[i - 1], coords[i]) * 1000)
+            }
+            let stepAlong: [Double?] = steps.map { step in
+                guard let stepCoord = step.coordinate, !coords.isEmpty else { return nil }
+                let kx = cos(stepCoord.latitude * .pi / 180)
+                var bestIndex = 0
+                var bestSq = Double.greatestFiniteMagnitude
+                for (i, c) in coords.enumerated() {
+                    let dLat = c.latitude - stepCoord.latitude
+                    let dLon = (c.longitude - stepCoord.longitude) * kx
+                    let sq = dLat * dLat + dLon * dLon
+                    if sq < bestSq { bestSq = sq; bestIndex = i }
+                }
+                return cumulative[bestIndex]
+            }
+            return NavRouteInfo(
                 distanceKm: route.distance / 1000,
                 etaMinutes: Int((route.expectedTravelTime / 60).rounded()),
                 routeName: route.name,
-                coordinates: coordinates(of: route.polyline),
-                steps: route.steps.compactMap { step in
-                    guard !step.instructions.isEmpty else { return nil }
-                    return NavStepInfo(instructions: step.instructions,
-                                       distanceMeters: step.distance,
-                                       coordinate: coordinates(of: step.polyline).first)
-                },
-                notices: route.advisoryNotices
+                coordinates: coords,
+                steps: steps,
+                notices: route.advisoryNotices,
+                cumulativeMeters: cumulative,
+                stepAlongMeters: stepAlong
             )
         }
     }
@@ -117,26 +144,23 @@ enum NavPlanner {
         guard !q.isEmpty else { return [] }
         var seenCities = Set<String>()
         var cities: [NavDestination] = []
-        for road in RoadData.all {
-            for city in road.cities where city.name.lowercased().contains(q) {
-                if seenCities.insert(city.name).inserted {
-                    cities.append(NavDestination(name: city.name,
-                                                 subtitle: "\(road.code) \(road.name) 途经城市",
-                                                 latitude: city.latitude,
-                                                 longitude: city.longitude))
-                }
+        for entry in RoadData.cityIndex where entry.lowerName.contains(q) {
+            if seenCities.insert(entry.city.name).inserted {
+                cities.append(NavDestination(name: entry.city.name,
+                                             subtitle: "\(entry.road.code) \(entry.road.name) 途经城市",
+                                             latitude: entry.city.latitude,
+                                             longitude: entry.city.longitude))
+                if cities.count >= 15 { break }
             }
         }
-        let pois = POIData.all
-            .filter { $0.name.lowercased().contains(q) || $0.nearCity.lowercased().contains(q) }
-            .prefix(20)
+        let pois = POIData.search(query: q, limit: 20)
             .map { poi in
                 NavDestination(name: poi.name,
                                subtitle: "\(poi.roadCode) \(poi.roadName) · \(poi.kind.rawValue)",
                                latitude: poi.latitude,
                                longitude: poi.longitude)
             }
-        return Array(cities.prefix(15)) + pois
+        return cities + pois
     }
 
     /// 导航进度：投影到路线，算剩余距离/下一步/是否偏离
@@ -157,10 +181,7 @@ enum NavPlanner {
         func xy(_ c: CLLocationCoordinate2D) -> (Double, Double) {
             ((c.longitude - current.longitude) * kx, (c.latitude - current.latitude) * ky)
         }
-        var cumulative: [Double] = [0]
-        for i in 1..<coords.count {
-            cumulative.append(cumulative[i - 1] + haversineKm(coords[i - 1], coords[i]) * 1000)
-        }
+        let cumulative = route.cumulativeMeters
         let total = cumulative.last ?? route.distanceKm * 1000
         var bestOff = Double.greatestFiniteMagnitude
         var bestAlong = 0.0
@@ -182,21 +203,12 @@ enum NavPlanner {
         }
         let remainingMeters = max(0, total - bestAlong)
         let fraction = total > 0 ? remainingMeters / total : 0
-        // 下一步：起点沿路线位置在当前位置之后的第一个分步
+        // 下一步：沿程位置在当前位置之后的第一个分步（规划时已预计算）
         var nextInstruction: String?
         var distanceToNext: Double?
-        for step in route.steps {
-            guard let stepCoord = step.coordinate else { continue }
-            // 找该分步起点在路线上的沿程位置（最近折线点）
-            var stepAlong = 0.0
-            var stepBest = Double.greatestFiniteMagnitude
-            for i in 0..<coords.count {
-                let d = haversineKm(stepCoord, coords[i]) * 1000
-                if d < stepBest {
-                    stepBest = d
-                    stepAlong = cumulative[i]
-                }
-            }
+        for (index, step) in route.steps.enumerated() {
+            guard index < route.stepAlongMeters.count,
+                  let stepAlong = route.stepAlongMeters[index] else { continue }
             if stepAlong > bestAlong + 30 {
                 nextInstruction = step.instructions
                 distanceToNext = stepAlong - bestAlong
