@@ -126,7 +126,16 @@ struct RoadMapView: UIViewRepresentable {
         tap.delegate = context.coordinator
         map.addGestureRecognizer(tap)
         context.coordinator.mapView = map
-        context.coordinator.rebuild(force: true)
+        // 几何解码放后台预热，首帧不冻结；预热完再首绘路线
+        let coordinator = context.coordinator
+        DispatchQueue.global(qos: .userInitiated).async {
+            GeometryData.prewarm()
+            POIData.prewarm()
+            DispatchQueue.main.async {
+                coordinator.ready = true
+                coordinator.rebuild(force: true)
+            }
+        }
         return map
     }
 
@@ -158,10 +167,14 @@ struct RoadMapView: UIViewRepresentable {
     final class Coordinator: NSObject, MKMapViewDelegate, UIGestureRecognizerDelegate {
         var parent: RoadMapView
         weak var mapView: MKMapView?
+        var ready = false
         var lastCommandID: UUID?
         private var lastSignature = ""
         private var lastBuiltRegion: MKCoordinateRegion?
         private var refreshWork: DispatchWorkItem?
+        // 编号牌/城市标记渲染成图片缓存复用，避免每次出队重建子视图与阴影
+        private var shieldImages: [String: UIImage] = [:]
+        private var badgeImages: [String: UIImage] = [:]
 
         init(parent: RoadMapView) { self.parent = parent }
 
@@ -179,6 +192,7 @@ struct RoadMapView: UIViewRepresentable {
         }
 
         func rebuildIfStateChanged() {
+            guard ready else { return }
             if signature != lastSignature {
                 rebuild(force: true)
             }
@@ -193,7 +207,13 @@ struct RoadMapView: UIViewRepresentable {
             scheduleRefresh()
         }
 
+        private var lastScheduleAt = Date.distantPast
         private func scheduleRefresh() {
+            guard ready else { return }
+            // 平移/缩放动画中回调很密，节流到约 8 次/秒安排重绘
+            let now = Date()
+            if now.timeIntervalSince(lastScheduleAt) < 0.12, refreshWork != nil { return }
+            lastScheduleAt = now
             refreshWork?.cancel()
             let work = DispatchWorkItem { [weak self] in
                 guard let self, let map = self.mapView else { return }
@@ -204,16 +224,16 @@ struct RoadMapView: UIViewRepresentable {
                     let movedLon = abs(region.center.longitude - last.center.longitude)
                     let tierSame = Self.tier(span: region.span.latitudeDelta) == Self.tier(span: last.span.latitudeDelta)
                     // 区域变化不大就不重绘，避免缩放动画中反复构建
-                    if tierSame, spanRatio > 0.62, spanRatio < 1.6,
-                       movedLat < region.span.latitudeDelta * 0.4,
-                       movedLon < region.span.longitudeDelta * 0.4 {
+                    if tierSame, spanRatio > 0.55, spanRatio < 1.8,
+                       movedLat < region.span.latitudeDelta * 0.55,
+                       movedLon < region.span.longitudeDelta * 0.55 {
                         return
                     }
                 }
                 self.rebuild(force: false)
             }
             refreshWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
         }
 
         static func tier(span: Double) -> GeometryTier {
@@ -244,7 +264,7 @@ struct RoadMapView: UIViewRepresentable {
             let span = region.span.latitudeDelta
             let tier = Self.tier(span: span)
 
-            let selectedRoad = parent.selectedID.flatMap { id in RoadData.all.first { $0.id == id } }
+            let selectedRoad = parent.selectedID.flatMap { RoadData.byCode[$0] }
             let visibleRoads = RoadData.all.filter {
                 parent.filter.includes($0) || $0.id == parent.selectedID
             }
@@ -258,48 +278,54 @@ struct RoadMapView: UIViewRepresentable {
             }
             let casingExtra: CGFloat = tier == .overview ? 1.6 : 3.6
 
-            var casings: [RoadOverlay] = []
-            var fills: [RoadOverlay] = []
-            var selectedCasings: [RoadOverlay] = []
-            var selectedFills: [RoadOverlay] = []
+            // 1.4.0 性能：同色同宽线段合并成单个 MultiPolyline。
+            // 旧写法每条公路描边+填充各一个 overlay（全国约 370 个渲染器），
+            // 现合并为描边 1 + 高速绿 1 + 国道红 1 + 选中 2，渲染器降到个位数。
+            // 视野裁剪走包围盒缓存，不再逐点扫描全部几何。
+            var casingSegments: [[CLLocationCoordinate2D]] = []
+            var expresswaySegments: [[CLLocationCoordinate2D]] = []
+            var nationalSegments: [[CLLocationCoordinate2D]] = []
+            var selectedSegments: [[CLLocationCoordinate2D]] = []
 
             for road in visibleRoads {
                 let isSelected = road.id == parent.selectedID
-                var segments = GeometryData.segments(for: road, tier: tier)
-                if tier != .overview {
-                    segments = segments.filter { Self.intersects($0, region: region, expand: 0.65) }
-                }
+                var segments = GeometryData.segments(for: road, tier: tier, in: region, expand: 0.65)
                 // 视野内线段过多时降一级精度，保证流畅
                 if segments.count > 2600, tier == .detail {
-                    segments = GeometryData.segments(for: road, tier: .mid)
-                        .filter { Self.intersects($0, region: region, expand: 0.65) }
+                    segments = GeometryData.segments(for: road, tier: .mid, in: region, expand: 0.65)
                 }
-                let dimAlpha: CGFloat = (selectedRoad != nil && !isSelected) ? 0.22 : 0.96
-                let width = isSelected ? baseWidth + 2.5 : baseWidth
-                let drawable = segments.filter { $0.count >= 2 }
-                guard !drawable.isEmpty else { continue }
-                let casing = RoadOverlay(segments: drawable,
-                                         stroke: .white,
-                                         width: width + casingExtra + (isSelected ? 2 : 0),
-                                         alpha: dimAlpha)
-                let fill = RoadOverlay(segments: drawable,
-                                       stroke: isSelected ? RoadUIColor.selected : RoadUIColor.of(road),
-                                       width: width,
-                                       alpha: dimAlpha)
-                if isSelected {
-                    selectedCasings.append(casing)
-                    selectedFills.append(fill)
-                } else {
-                    casings.append(casing)
-                    fills.append(fill)
+                for segment in segments where segment.count >= 2 {
+                    if isSelected {
+                        selectedSegments.append(segment)
+                    } else if road.type == .expressway {
+                        expresswaySegments.append(segment)
+                    } else {
+                        nationalSegments.append(segment)
+                    }
                 }
             }
+            casingSegments = expresswaySegments + nationalSegments
 
+            let dimAlpha: CGFloat = selectedRoad != nil ? 0.22 : 0.96
             var overlays: [MKOverlay] = []
-            overlays += casings
-            overlays += fills
-            overlays += selectedCasings
-            overlays += selectedFills
+            if !casingSegments.isEmpty {
+                overlays.append(RoadOverlay(segments: casingSegments, stroke: .white,
+                                            width: baseWidth + casingExtra, alpha: dimAlpha))
+            }
+            if !expresswaySegments.isEmpty {
+                overlays.append(RoadOverlay(segments: expresswaySegments, stroke: RoadUIColor.expressway,
+                                            width: baseWidth, alpha: dimAlpha))
+            }
+            if !nationalSegments.isEmpty {
+                overlays.append(RoadOverlay(segments: nationalSegments, stroke: RoadUIColor.national,
+                                            width: baseWidth, alpha: dimAlpha))
+            }
+            if !selectedSegments.isEmpty {
+                overlays.append(RoadOverlay(segments: selectedSegments, stroke: .white,
+                                            width: baseWidth + 2.5 + casingExtra + 2, alpha: 0.96))
+                overlays.append(RoadOverlay(segments: selectedSegments, stroke: RoadUIColor.selected,
+                                            width: baseWidth + 2.5, alpha: 0.96))
+            }
             if let route = parent.route, route.coordinates.count >= 2 {
                 let routeWidth: CGFloat = parent.following ? 9 : 6
                 overlays.append(RoadOverlay(segments: [route.coordinates], stroke: .white, width: routeWidth + 3.5, alpha: 1))
@@ -339,35 +365,18 @@ struct RoadMapView: UIViewRepresentable {
             }
         }
 
-        static func intersects(_ segment: [CLLocationCoordinate2D],
-                               region: MKCoordinateRegion, expand: Double) -> Bool {
-            let latPad = region.span.latitudeDelta * expand
-            let lonPad = region.span.longitudeDelta * expand
-            let minLat = region.center.latitude - region.span.latitudeDelta / 2 - latPad
-            let maxLat = region.center.latitude + region.span.latitudeDelta / 2 + latPad
-            let minLon = region.center.longitude - region.span.longitudeDelta / 2 - lonPad
-            let maxLon = region.center.longitude + region.span.longitudeDelta / 2 + lonPad
-            // 线段包围盒与视野相交
-            var sMinLat = Double.greatestFiniteMagnitude, sMaxLat = -Double.greatestFiniteMagnitude
-            var sMinLon = Double.greatestFiniteMagnitude, sMaxLon = -Double.greatestFiniteMagnitude
-            for c in segment {
-                sMinLat = min(sMinLat, c.latitude); sMaxLat = max(sMaxLat, c.latitude)
-                sMinLon = min(sMinLon, c.longitude); sMaxLon = max(sMaxLon, c.longitude)
-            }
-            return sMaxLat >= minLat && sMinLat <= maxLat && sMaxLon >= minLon && sMinLon <= maxLon
-        }
-
         // MARK: 编号牌：沿线等距放置，网格去重防拥挤
         private func shieldAnnotations(roads: [Road], selectedRoad: Road?,
                                        region: MKCoordinateRegion) -> [ShieldAnnotation] {
             let span = region.span.latitudeDelta
             guard span <= 14 else { return [] }
-            let tier = Self.tier(span: span)
+            // 编号牌位置用省级精度几何扫描即可（街道级全量几何点太多）
+            let tier: GeometryTier = span > 7 ? .overview : .mid
             let spacing = span * 0.95
             let cell = span / 4.5
             var occupied = Set<String>()
             var result: [ShieldAnnotation] = []
-            let cap = 56
+            let cap = 48
 
             // 选中线路的编号牌优先，其余按筛选显示（选中时只显示选中线路编号牌）
             let shieldRoads: [Road]
@@ -379,7 +388,9 @@ struct RoadMapView: UIViewRepresentable {
 
             for road in shieldRoads {
                 if result.count >= cap { break }
-                let segments = GeometryData.segments(for: road, tier: tier)
+                if let bounds = GeometryData.bounds(for: road),
+                   !bounds.intersects(region: region, expand: 0.1) { continue }
+                let segments = GeometryData.segments(for: road, tier: tier, in: region, expand: 0.1)
                 var sinceLast = spacing   // 进入视野的第一点就放一块牌
                 for segment in segments {
                     if result.count >= cap { break }
@@ -431,28 +442,7 @@ struct RoadMapView: UIViewRepresentable {
                 view.annotation = shield
                 view.canShowCallout = false
                 view.displayPriority = .required
-                for sub in view.subviews { sub.removeFromSuperview() }
-                let label = UILabel()
-                label.text = shield.code
-                label.font = .boldSystemFont(ofSize: 11)
-                label.textColor = .white
-                label.textAlignment = .center
-                label.sizeToFit()
-                let w = label.bounds.width + 10
-                let h: CGFloat = 18
-                label.frame = CGRect(x: 0, y: 0, width: w, height: h)
-                let plate = UIView(frame: CGRect(x: 0, y: 0, width: w, height: h))
-                plate.backgroundColor = shield.isExpressway ? RoadUIColor.expressway : RoadUIColor.national
-                plate.layer.cornerRadius = 4
-                plate.layer.borderWidth = 1.5
-                plate.layer.borderColor = UIColor.white.cgColor
-                plate.layer.shadowColor = UIColor.black.cgColor
-                plate.layer.shadowOpacity = 0.35
-                plate.layer.shadowRadius = 2
-                plate.layer.shadowOffset = CGSize(width: 0, height: 1)
-                plate.addSubview(label)
-                view.addSubview(plate)
-                view.frame = CGRect(x: 0, y: 0, width: w, height: h)
+                view.image = shieldImage(code: shield.code, isExpressway: shield.isExpressway)
                 view.centerOffset = .zero
                 return view
             }
@@ -476,29 +466,7 @@ struct RoadMapView: UIViewRepresentable {
                 view.annotation = city
                 view.canShowCallout = true
                 view.displayPriority = .defaultHigh
-                for sub in view.subviews { sub.removeFromSuperview() }
-                if let badge = city.badge {
-                    let label = UILabel(frame: CGRect(x: 0, y: 0, width: 22, height: 22))
-                    label.text = badge
-                    label.font = .boldSystemFont(ofSize: 11)
-                    label.textColor = .white
-                    label.textAlignment = .center
-                    label.backgroundColor = badge == "起" ? .systemGreen : .systemRed
-                    label.layer.cornerRadius = 11
-                    label.layer.masksToBounds = true
-                    label.layer.borderWidth = 2
-                    label.layer.borderColor = UIColor.white.cgColor
-                    view.addSubview(label)
-                    view.frame = CGRect(x: 0, y: 0, width: 22, height: 22)
-                } else {
-                    let dot = UIView(frame: CGRect(x: 0, y: 0, width: 9, height: 9))
-                    dot.backgroundColor = .white
-                    dot.layer.cornerRadius = 4.5
-                    dot.layer.borderWidth = 1.5
-                    dot.layer.borderColor = UIColor.black.withAlphaComponent(0.55).cgColor
-                    view.addSubview(dot)
-                    view.frame = CGRect(x: 0, y: 0, width: 9, height: 9)
-                }
+                view.image = badgeImage(badge: city.badge)
                 view.centerOffset = .zero
                 return view
             }
@@ -517,5 +485,67 @@ struct RoadMapView: UIViewRepresentable {
 
             return nil
         }
+        private func shieldImage(code: String, isExpressway: Bool) -> UIImage {
+            let key = code + (isExpressway ? "-e" : "-n")
+            if let hit = shieldImages[key] { return hit }
+            let label = UILabel()
+            label.text = code
+            label.font = .boldSystemFont(ofSize: 11)
+            label.textColor = .white
+            label.textAlignment = .center
+            label.sizeToFit()
+            let size = CGSize(width: label.bounds.width + 10, height: 18)
+            let renderer = UIGraphicsImageRenderer(size: size)
+            let image = renderer.image { _ in
+                let rect = CGRect(origin: .zero, size: size).insetBy(dx: 0.75, dy: 0.75)
+                let path = UIBezierPath(roundedRect: rect, cornerRadius: 4)
+                (isExpressway ? RoadUIColor.expressway : RoadUIColor.national).setFill()
+                path.fill()
+                UIColor.white.setStroke()
+                path.lineWidth = 1.5
+                path.stroke()
+                label.frame = CGRect(origin: .zero, size: size)
+                label.drawText(in: label.frame)
+            }
+            shieldImages[key] = image
+            return image
+        }
+
+        private func badgeImage(badge: String?) -> UIImage {
+            let key = badge ?? "dot"
+            if let hit = badgeImages[key] { return hit }
+            let size = badge == nil ? CGSize(width: 9, height: 9) : CGSize(width: 22, height: 22)
+            let renderer = UIGraphicsImageRenderer(size: size)
+            let image = renderer.image { _ in
+                let rect = CGRect(origin: .zero, size: size)
+                if let badge {
+                    let path = UIBezierPath(ovalIn: rect.insetBy(dx: 1, dy: 1))
+                    (badge == "起" ? UIColor.systemGreen : UIColor.systemRed).setFill()
+                    path.fill()
+                    UIColor.white.setStroke()
+                    path.lineWidth = 2
+                    path.stroke()
+                    let text = badge as NSString
+                    let attrs: [NSAttributedString.Key: Any] = [
+                        .font: UIFont.boldSystemFont(ofSize: 11),
+                        .foregroundColor: UIColor.white
+                    ]
+                    let textSize = text.size(withAttributes: attrs)
+                    text.draw(at: CGPoint(x: (size.width - textSize.width) / 2,
+                                          y: (size.height - textSize.height) / 2),
+                              withAttributes: attrs)
+                } else {
+                    let path = UIBezierPath(ovalIn: rect.insetBy(dx: 0.75, dy: 0.75))
+                    UIColor.white.setFill()
+                    path.fill()
+                    UIColor.black.withAlphaComponent(0.55).setStroke()
+                    path.lineWidth = 1.5
+                    path.stroke()
+                }
+            }
+            badgeImages[key] = image
+            return image
+        }
+
     }
 }
