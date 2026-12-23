@@ -1,0 +1,69 @@
+name: Build IPA (unsigned)
+
+# 未签名 IPA，交给 Sideloadly / AltStore 自签。
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select newest Xcode
+        run: |
+          ls /Applications | grep -i Xcode || true
+          NEWEST=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          if [ -n "$NEWEST" ]; then sudo xcode-select -s "$NEWEST"; fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -list -project RoadNet.xcodeproj
+
+      - name: Build unit tests (compile check; no simulator on this runner)
+        run: |
+          xcodebuild build-for-testing -project RoadNet.xcodeproj \
+            -scheme RoadNet \
+            -configuration Debug \
+            -sdk iphoneos \
+            -derivedDataPath build/dd-test \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            | tail -30
+
+      - name: Build (unsigned app bundle)
+        run: |
+          xcodebuild -project RoadNet.xcodeproj \
+            -scheme RoadNet \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/dd \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package Payload
+        run: |
+          set -euo pipefail
+          mkdir -p build/Payload
+          cp -R build/dd/Build/Products/Release-iphoneos/RoadNet.app build/Payload/
+          cd build
+          zip -qr RoadNet-unsigned.ipa Payload
+          ls -lh RoadNet-unsigned.ipa
+
+      - name: Upload unsigned artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RoadNet-unsigned-ipa
+          path: build/RoadNet-unsigned.ipa
+          retention-days: 30
