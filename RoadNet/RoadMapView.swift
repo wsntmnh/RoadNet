@@ -126,16 +126,9 @@ struct RoadMapView: UIViewRepresentable {
         tap.delegate = context.coordinator
         map.addGestureRecognizer(tap)
         context.coordinator.mapView = map
-        // 几何解码放后台预热，首帧不冻结；预热完再首绘路线
-        let coordinator = context.coordinator
-        DispatchQueue.global(qos: .userInitiated).async {
-            GeometryData.prewarm()
-            POIData.prewarm()
-            DispatchQueue.main.async {
-                coordinator.ready = true
-                coordinator.rebuild(force: true)
-            }
-        }
+        // 1.5.0：打开不加载全部道路几何，干净底图立即就绪；
+        // 用户选高速/国道/全部或选中一条后才按需后台加载对应几何再绘制。
+        context.coordinator.ready = true
         return map
     }
 
@@ -172,6 +165,7 @@ struct RoadMapView: UIViewRepresentable {
         private var lastSignature = ""
         private var lastBuiltRegion: MKCoordinateRegion?
         private var refreshWork: DispatchWorkItem?
+        private var loadingSignature: String?
         // 编号牌/城市标记渲染成图片缓存复用，避免每次出队重建子视图与阴影
         private var shieldImages: [String: UIImage] = [:]
         private var badgeImages: [String: UIImage] = [:]
@@ -267,6 +261,28 @@ struct RoadMapView: UIViewRepresentable {
             let selectedRoad = parent.selectedID.flatMap { RoadData.byCode[$0] }
             let visibleRoads = RoadData.all.filter {
                 parent.filter.includes($0) || $0.id == parent.selectedID
+            }
+            // 按需加载：要显示的道路几何还没解码时后台解码，好了再重绘，
+            // 不在主线程同步解码全部（默认不显示时 visibleRoads 为空，零加载）。
+            let unloaded = visibleRoads.filter { !GeometryData.isLoaded($0) }
+            if !unloaded.isEmpty {
+                if loadingSignature != signature {
+                    loadingSignature = signature
+                    let sig = signature
+                    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                        for road in unloaded {
+                            _ = GeometryData.segments(for: road, tier: .overview)
+                            _ = GeometryData.segments(for: road, tier: .mid)
+                            _ = GeometryData.bounds(for: road)
+                        }
+                        DispatchQueue.main.async {
+                            guard let self else { return }
+                            if self.loadingSignature == sig { self.loadingSignature = nil }
+                            self.rebuild(force: true)
+                        }
+                    }
+                }
+                return
             }
 
             // 线宽随缩放：总览细线看清路网，街道级粗如路形
