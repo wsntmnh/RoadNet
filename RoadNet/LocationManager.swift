@@ -1,4 +1,7 @@
 // LocationManager.swift — 定位（显示位置、算附近公路）
+// 1.4.0 性能：定位更新节流。普通模式移动不足约 40 米不发布，
+// 避免每次 GPS 回调都触发整页 SwiftUI 重算；导航模式约 8 米发布一次。
+// 地图上的蓝点由 MapKit 自己显示，不受此节流影响。
 import Foundation
 import CoreLocation
 import Combine
@@ -8,11 +11,14 @@ final class LocationManager: NSObject, ObservableObject, CLLocationManagerDelega
     @Published var authorized = false
 
     private let manager = CLLocationManager()
+    private var lastPublished: CLLocation?
+    private var navigationMode = false
 
     override init() {
         super.init()
         manager.delegate = self
         manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+        manager.distanceFilter = 40
     }
 
     func request() {
@@ -22,24 +28,32 @@ final class LocationManager: NSObject, ObservableObject, CLLocationManagerDelega
 
     /// 应用内导航跟随时提高定位精度与频率
     func setNavigationMode(_ on: Bool) {
+        navigationMode = on
         if on {
             manager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
-            manager.distanceFilter = 5
+            manager.distanceFilter = 8
             manager.startUpdatingLocation()
         } else {
             manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
-            manager.distanceFilter = kCLDistanceFilterNone
+            manager.distanceFilter = 40
         }
     }
 
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         let status = manager.authorizationStatus
-        authorized = (status == .authorizedWhenInUse || status == .authorizedAlways)
-        if authorized { manager.startUpdatingLocation() }
+        let nowAuthorized = (status == .authorizedWhenInUse || status == .authorizedAlways)
+        if authorized != nowAuthorized { authorized = nowAuthorized }
+        if nowAuthorized { manager.startUpdatingLocation() }
     }
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        coordinate = locations.last?.coordinate
+        guard let latest = locations.last else { return }
+        let threshold: CLLocationDistance = navigationMode ? 8 : 40
+        if let last = lastPublished, latest.distance(from: last) < threshold {
+            return
+        }
+        lastPublished = latest
+        coordinate = latest.coordinate
     }
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
