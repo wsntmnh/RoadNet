@@ -5,9 +5,44 @@
 // 本地/街道级用实际几何。无几何数据的线路回退城市连线示意。
 import Foundation
 import CoreLocation
+import MapKit
 
 enum GeometryTier {
     case overview, mid, detail
+}
+
+/// 经纬度包围盒（几何视野裁剪缓存用）
+struct GeoBounds {
+    var minLat: Double
+    var maxLat: Double
+    var minLon: Double
+    var maxLon: Double
+
+    init(coordinates: [CLLocationCoordinate2D]) {
+        var loLat = Double.greatestFiniteMagnitude, hiLat = -Double.greatestFiniteMagnitude
+        var loLon = Double.greatestFiniteMagnitude, hiLon = -Double.greatestFiniteMagnitude
+        for c in coordinates {
+            loLat = min(loLat, c.latitude); hiLat = max(hiLat, c.latitude)
+            loLon = min(loLon, c.longitude); hiLon = max(hiLon, c.longitude)
+        }
+        minLat = loLat; maxLat = hiLat; minLon = loLon; maxLon = hiLon
+    }
+
+    func union(_ other: GeoBounds) -> GeoBounds {
+        var r = self
+        r.minLat = min(minLat, other.minLat); r.maxLat = max(maxLat, other.maxLat)
+        r.minLon = min(minLon, other.minLon); r.maxLon = max(maxLon, other.maxLon)
+        return r
+    }
+
+    func intersects(region: MKCoordinateRegion, expand: Double) -> Bool {
+        let latPad = region.span.latitudeDelta * expand
+        let lonPad = region.span.longitudeDelta * expand
+        return maxLat >= region.center.latitude - region.span.latitudeDelta / 2 - latPad
+            && minLat <= region.center.latitude + region.span.latitudeDelta / 2 + latPad
+            && maxLon >= region.center.longitude - region.span.longitudeDelta / 2 - lonPad
+            && minLon <= region.center.longitude + region.span.longitudeDelta / 2 + lonPad
+    }
 }
 
 enum GeometryData {
@@ -468,16 +503,47 @@ enum GeometryData {
         "G8517": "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",
     ]
 
+    // 1.4.0 性能：缓存加锁，支持后台预热解码；解码本身在锁外进行，
+    // 主线程与后台线程可并行解码不同线路，启动/首绘不被单线程解码堵住。
+    private static let cacheLock = NSLock()
     private static var detailCache: [String: [[CLLocationCoordinate2D]]] = [:]
     private static var derivedCache: [String: [[CLLocationCoordinate2D]]] = [:]
+    private static var segmentBoundsCache: [String: [GeoBounds]] = [:]
+    private static var roadBoundsCache: [String: GeoBounds] = [:]
+
+    private static func cachedDetail(_ key: String) -> [[CLLocationCoordinate2D]]? {
+        cacheLock.lock(); defer { cacheLock.unlock() }
+        return detailCache[key]
+    }
+    private static func cachedDerived(_ key: String) -> [[CLLocationCoordinate2D]]? {
+        cacheLock.lock(); defer { cacheLock.unlock() }
+        return derivedCache[key]
+    }
+    private static func cachedSegmentBounds(_ key: String) -> [GeoBounds]? {
+        cacheLock.lock(); defer { cacheLock.unlock() }
+        return segmentBoundsCache[key]
+    }
+    private static func cachedRoadBounds(_ key: String) -> GeoBounds? {
+        cacheLock.lock(); defer { cacheLock.unlock() }
+        return roadBoundsCache[key]
+    }
+
+    /// 后台预热：解码全部几何并派生总览/省级线与包围盒，之后地图重绘只查缓存。
+    static func prewarm() {
+        for road in RoadData.all {
+            _ = segments(for: road, tier: .overview)
+            _ = segments(for: road, tier: .mid)
+            _ = bounds(for: road)
+        }
+    }
 
     /// 解码一条公路的实际几何链（缓存）
     static func detailSegments(for road: Road) -> [[CLLocationCoordinate2D]] {
-        if let hit = detailCache[road.code] { return hit }
+        if let hit = cachedDetail(road.code) { return hit }
         guard let text = encoded[road.code],
               let data = Data(base64Encoded: text) else {
             let fallback = road.coordinates.count >= 2 ? [road.coordinates] : []
-            detailCache[road.code] = fallback
+            cacheLock.lock(); detailCache[road.code] = fallback; cacheLock.unlock()
             return fallback
         }
         var reader = VarintReader(data: data)
@@ -501,7 +567,7 @@ enum GeometryData {
             }
             chains.append(chain)
         }
-        detailCache[road.code] = chains
+        cacheLock.lock(); detailCache[road.code] = chains; cacheLock.unlock()
         return chains
     }
 
@@ -510,11 +576,12 @@ enum GeometryData {
                                 stepDegrees: Double,
                                 minChainKm: Double) -> [[CLLocationCoordinate2D]] {
         var result: [[CLLocationCoordinate2D]] = []
+        // 每条链长度只算一次（旧写法在 max 比较里反复全量计算）
+        let lengths = chains.map { chainLengthKm($0) }
         // 最长链始终保留，避免短线路在总览消失
-        let longest = chains.max { chainLengthKm($0) < chainLengthKm($1) }
-        for chain in chains {
-            let lengthKm = chainLengthKm(chain)
-            if lengthKm < minChainKm, chain.count != longest?.count || chain.first?.latitude != longest?.first?.latitude {
+        let longestIndex = lengths.indices.max { lengths[$0] < lengths[$1] }
+        for (index, chain) in chains.enumerated() {
+            if lengths[index] < minChainKm, index != longestIndex {
                 continue
             }
             var sampledChain: [CLLocationCoordinate2D] = []
@@ -542,9 +609,14 @@ enum GeometryData {
     }
 
     private static func chainLengthKm(_ chain: [CLLocationCoordinate2D]) -> Double {
+        guard chain.count >= 2 else { return 0 }
+        // 平面近似足够判断长短，避免每点三角函数
+        let kx = 111.32 * cos(chain[0].latitude * .pi / 180)
         var total = 0.0
         for i in 1..<chain.count {
-            total += haversineKm(chain[i - 1], chain[i])
+            let dLat = (chain[i].latitude - chain[i - 1].latitude) * 110.57
+            let dLon = (chain[i].longitude - chain[i - 1].longitude) * kx
+            total += hypot(dLat, dLon)
         }
         return total
     }
@@ -555,15 +627,52 @@ enum GeometryData {
             return detailSegments(for: road)
         case .mid, .overview:
             let key = road.code + (tier == .mid ? "-mid" : "-overview")
-            if let hit = derivedCache[key] { return hit }
+            if let hit = cachedDerived(key) { return hit }
             let detail = detailSegments(for: road)
             let derived = tier == .mid
                 ? sampled(detail, stepDegrees: 0.012, minChainKm: 2)
                 : sampled(detail, stepDegrees: 0.055, minChainKm: 8)
             let result = derived.isEmpty ? detail : derived
-            derivedCache[key] = result
+            cacheLock.lock(); derivedCache[key] = result; cacheLock.unlock()
             return result
         }
+    }
+
+    private static func tierKey(_ road: Road, _ tier: GeometryTier) -> String {
+        road.code + (tier == .detail ? "-detail" : tier == .mid ? "-mid" : "-overview")
+    }
+
+    /// 每段包围盒只算一次并缓存；重绘时不再逐点扫描全部几何判断是否在视野内。
+    private static func segmentBounds(for road: Road, tier: GeometryTier) -> [GeoBounds] {
+        let key = tierKey(road, tier)
+        if let hit = cachedSegmentBounds(key) { return hit }
+        let bounds = segments(for: road, tier: tier).map { GeoBounds(coordinates: $0) }
+        cacheLock.lock(); segmentBoundsCache[key] = bounds; cacheLock.unlock()
+        return bounds
+    }
+
+    /// 整条线路包围盒（总览几何），框选/视野跳过用
+    static func bounds(for road: Road) -> GeoBounds? {
+        if let hit = cachedRoadBounds(road.code) { return hit }
+        let all = segmentBounds(for: road, tier: .overview)
+        guard var result = all.first else { return nil }
+        for b in all.dropFirst() { result = result.union(b) }
+        cacheLock.lock(); roadBoundsCache[road.code] = result; cacheLock.unlock()
+        return result
+    }
+
+    /// 只返回与视野（外扩 expand 倍）相交的线段，走包围盒缓存
+    static func segments(for road: Road, tier: GeometryTier,
+                         in region: MKCoordinateRegion, expand: Double) -> [[CLLocationCoordinate2D]] {
+        let segs = segments(for: road, tier: tier)
+        let bounds = segmentBounds(for: road, tier: tier)
+        guard bounds.count == segs.count else { return segs }
+        var result: [[CLLocationCoordinate2D]] = []
+        result.reserveCapacity(segs.count)
+        for i in segs.indices where bounds[i].intersects(region: region, expand: expand) {
+            result.append(segs[i])
+        }
+        return result
     }
 
     static func hasGeometry(_ road: Road) -> Bool {
@@ -575,15 +684,19 @@ enum GeometryData {
     /// 把点吸附到该线路实际几何最近点（无几何时原样返回）
     static func snap(_ coord: CLLocationCoordinate2D, to road: Road) -> CLLocationCoordinate2D {
         guard encoded[road.code] != nil else { return coord }
+        // 平面距离平方比较，避免每点 haversine 三角函数
+        let kx = cos(coord.latitude * .pi / 180)
         var best = coord
-        var bestKm = Double.greatestFiniteMagnitude
+        var bestSq = Double.greatestFiniteMagnitude
         for seg in segments(for: road, tier: .mid) {
             for point in seg {
-                let d = haversineKm(coord, point)
-                if d < bestKm { bestKm = d; best = point }
+                let dLat = point.latitude - coord.latitude
+                let dLon = (point.longitude - coord.longitude) * kx
+                let sq = dLat * dLat + dLon * dLon
+                if sq < bestSq { bestSq = sq; best = point }
             }
         }
-        return bestKm < 60 ? best : coord
+        return sqrt(bestSq) * 111 < 60 ? best : coord
     }
 }
 
