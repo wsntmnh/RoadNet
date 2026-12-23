@@ -81,6 +81,7 @@ struct MapTab: View {
         MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: 34.5, longitude: 106),
                            span: MKCoordinateSpan(latitudeDelta: 28, longitudeDelta: 38)))
     @State private var showDetail = false
+    @State private var pendingLocate = false
 
     var selectedRoad: Road? {
         guard let selectedID else { return nil }
@@ -151,6 +152,26 @@ struct MapTab: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.top, 8)
+
+                // 我的位置：回到当前位置
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        Button {
+                            locateMe()
+                        } label: {
+                            Label("我的位置", systemImage: "location.fill")
+                                .font(.subheadline.bold())
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                                .background(.regularMaterial, in: Capsule())
+                                .shadow(radius: 3)
+                        }
+                    }
+                }
+                .padding(.trailing, 12)
+                .padding(.bottom, selectedRoad == nil ? 24 : 150)
             }
             .navigationTitle(selectedRoad.map { "\($0.code) \($0.name)" } ?? "全国公路网")
             .navigationBarTitleDisplayMode(.inline)
@@ -166,11 +187,34 @@ struct MapTab: View {
                     }
                 }
             }
+            .onChange(of: location.coordinate?.latitude) { _, _ in
+                if pendingLocate, let coord = location.coordinate {
+                    pendingLocate = false
+                    centerOn(coord)
+                }
+            }
             .sheet(isPresented: $showDetail) {
                 if let road = selectedRoad {
                     RoadDetailView(road: road)
                 }
             }
+        }
+    }
+
+    private func locateMe() {
+        location.request()
+        if let coord = location.coordinate {
+            centerOn(coord)
+        } else {
+            pendingLocate = true
+        }
+    }
+
+    private func centerOn(_ coord: CLLocationCoordinate2D) {
+        withAnimation(.easeInOut(duration: 0.8)) {
+            position = .region(MKCoordinateRegion(
+                center: coord,
+                span: MKCoordinateSpan(latitudeDelta: 1.6, longitudeDelta: 1.6)))
         }
     }
 
