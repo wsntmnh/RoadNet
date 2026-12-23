@@ -19,12 +19,13 @@ enum RoadFilter: String, CaseIterable, Identifiable {
 }
 
 func roadColor(_ road: Road) -> Color {
-    road.type == .expressway ? .red : .orange
+    // 与地图编号牌一致：高速绿、国道红
+    road.type == .expressway ? Color(red: 0, green: 0.58, blue: 0.27) : Color(red: 0.83, green: 0.18, blue: 0.18)
 }
 
 /// 框住整条线路的地图区域
 func regionFitting(_ road: Road) -> MKCoordinateRegion {
-    let coords = road.displaySegments.flatMap { $0 }
+    let coords = road.overviewSegments.flatMap { $0 }
     guard let first = coords.first else {
         return MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: 35, longitude: 105),
                                   span: MKCoordinateSpan(latitudeDelta: 30, longitudeDelta: 40))
@@ -82,9 +83,7 @@ struct MapTab: View {
     @Binding var selectedID: String?
     @Binding var destination: NavDestination?
     @State private var filter: RoadFilter = .all
-    @State private var position: MapCameraPosition = .region(
-        MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: 34.5, longitude: 106),
-                           span: MKCoordinateSpan(latitudeDelta: 28, longitudeDelta: 38)))
+    @State private var cameraCommand: CameraCommand?
     @State private var showDetail = false
     @State private var pendingLocate = false
     @State private var showExits = true
@@ -102,28 +101,23 @@ struct MapTab: View {
         return RoadData.all.first { $0.id == selectedID }
     }
 
-    var visibleRoads: [Road] {
-        RoadData.all.filter { filter.includes($0) || $0.id == selectedID }
-    }
-
     var body: some View {
         NavigationStack {
             ZStack(alignment: .top) {
-                MapReader { proxy in
-                Map(position: $position) { mapContent }
-                .onTapGesture { point in
-                    guard pickingDestination,
-                          let coord = proxy.convert(point, from: .local) else { return }
+                RoadMapView(filter: filter,
+                            selectedID: selectedID,
+                            showExits: showExits,
+                            showServices: showServices,
+                            showGas: showGas,
+                            destination: destination,
+                            route: route,
+                            pickingDestination: pickingDestination,
+                            following: following,
+                            cameraCommand: cameraCommand) { coord in
                     pickingDestination = false
                     destination = NavDestination(name: "地图选点",
                                                  latitude: coord.latitude,
                                                  longitude: coord.longitude)
-                }
-                }
-                .mapControls {
-                    MapUserLocationButton()
-                    MapCompass()
-                    MapScaleView()
                 }
                 .ignoresSafeArea(edges: .bottom)
 
@@ -138,10 +132,10 @@ struct MapTab: View {
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
 
                     HStack(spacing: 14) {
-                        legend(color: .red, text: "高速公路 \(RoadData.expressways.count) 条")
-                        legend(color: .orange, text: "普通国道 \(RoadData.nationals.count) 条")
+                        legend(color: Color(red: 0, green: 0.58, blue: 0.27), text: "高速公路 \(RoadData.expressways.count) 条")
+                        legend(color: Color(red: 0.83, green: 0.18, blue: 0.18), text: "普通国道 \(RoadData.nationals.count) 条")
                         Spacer()
-                        Text("实际走向")
+                        Text("路形+编号牌")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -206,9 +200,7 @@ struct MapTab: View {
             }
             .onChange(of: selectedID) { _, _ in
                 if let road = selectedRoad {
-                    withAnimation(.easeInOut(duration: 0.8)) {
-                        position = .region(regionFitting(road))
-                    }
+                    cameraCommand = CameraCommand(region: regionFitting(road))
                 }
             }
             .onChange(of: location.coordinate?.latitude) { _, _ in
@@ -264,68 +256,6 @@ struct MapTab: View {
         }
     }
 
-    @MapContentBuilder
-    private var mapContent: some MapContent {
-        roadsContent
-        selectedContent
-        poiContent
-        routeContent
-        UserAnnotation()
-    }
-
-    @MapContentBuilder
-    private var roadsContent: some MapContent {
-        ForEach(visibleRoads.filter { $0.id != selectedID }) { road in
-            ForEach(Array(road.overviewSegments.enumerated()), id: \.offset) { _, segment in
-                MapPolyline(coordinates: segment)
-                    .stroke(roadColor(road).opacity(selectedID == nil ? 0.75 : 0.13),
-                            lineWidth: selectedID == nil ? 2.5 : 1.5)
-            }
-        }
-    }
-
-    @MapContentBuilder
-    private var selectedContent: some MapContent {
-        if let road = selectedRoad, !road.displaySegments.isEmpty {
-            ForEach(Array(road.displaySegments.enumerated()), id: \.offset) { _, segment in
-                MapPolyline(coordinates: segment).stroke(Color.white, lineWidth: 8)
-            }
-            ForEach(Array(road.displaySegments.enumerated()), id: \.offset) { _, segment in
-                MapPolyline(coordinates: segment).stroke(roadColor(road), lineWidth: 5)
-            }
-            ForEach(Array(road.cities.enumerated()), id: \.offset) { index, city in
-                Annotation(city.name, coordinate: city.coordinate) {
-                    cityMarker(index: index, count: road.cities.count)
-                }
-            }
-        } else if let road = selectedRoad, let city = road.cities.first {
-            Annotation(city.name, coordinate: city.coordinate) {
-                cityMarker(index: 0, count: 1)
-            }
-        }
-    }
-
-    @MapContentBuilder
-    private var poiContent: some MapContent {
-        if let road = selectedRoad, road.type == .expressway {
-            ForEach(visiblePOIs(road)) { poi in
-                Marker(poi.name, systemImage: poi.kind.systemImage, coordinate: poi.coordinate)
-                    .tint(poi.kind.color)
-            }
-        }
-    }
-
-    @MapContentBuilder
-    private var routeContent: some MapContent {
-        if let route {
-            MapPolyline(coordinates: route.coordinates).stroke(Color.blue, lineWidth: 6)
-        }
-        if let destination {
-            Marker(destination.name, systemImage: "flag.checkered", coordinate: destination.coordinate)
-                .tint(.purple)
-        }
-    }
-
     private func planRoute() {
         guard let destination else { return }
         guard let coord = location.coordinate else {
@@ -349,13 +279,11 @@ struct MapTab: View {
                             minLat = min(minLat, c.latitude); maxLat = max(maxLat, c.latitude)
                             minLon = min(minLon, c.longitude); maxLon = max(maxLon, c.longitude)
                         }
-                        withAnimation(.easeInOut(duration: 0.8)) {
-                            position = .region(MKCoordinateRegion(
-                                center: CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2,
-                                                               longitude: (minLon + maxLon) / 2),
-                                span: MKCoordinateSpan(latitudeDelta: max(0.3, (maxLat - minLat) * 1.3),
-                                                       longitudeDelta: max(0.3, (maxLon - minLon) * 1.3))))
-                        }
+                        cameraCommand = CameraCommand(region: MKCoordinateRegion(
+                            center: CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2,
+                                                           longitude: (minLon + maxLon) / 2),
+                            span: MKCoordinateSpan(latitudeDelta: max(0.3, (maxLat - minLat) * 1.3),
+                                                   longitudeDelta: max(0.3, (maxLon - minLon) * 1.3))))
                     }
                 }
             } catch {
@@ -399,9 +327,6 @@ struct MapTab: View {
                 .font(.subheadline.bold())
                 Button(following ? "停止跟随" : "跟随定位") {
                     following.toggle()
-                    if following {
-                        position = .userLocation(followsHeading: true, fallback: .automatic)
-                    }
                 }
                 .font(.subheadline.bold())
                 if route != nil {
@@ -418,16 +343,6 @@ struct MapTab: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
         .padding(.horizontal, 12)
         .padding(.bottom, 8)
-    }
-
-    private func visiblePOIs(_ road: Road) -> [RoadPOI] {
-        POIData.pois(for: road).filter { poi in
-            switch poi.kind {
-            case .exit: return showExits
-            case .service: return showServices
-            case .gas: return showGas
-            }
-        }
     }
 
     private func layerChip(kind: POIKind, isOn: Binding<Bool>) -> some View {
@@ -453,35 +368,9 @@ struct MapTab: View {
     }
 
     private func centerOn(_ coord: CLLocationCoordinate2D) {
-        withAnimation(.easeInOut(duration: 0.8)) {
-            position = .region(MKCoordinateRegion(
-                center: coord,
-                span: MKCoordinateSpan(latitudeDelta: 1.6, longitudeDelta: 1.6)))
-        }
-    }
-
-    @ViewBuilder
-    private func cityMarker(index: Int, count: Int) -> some View {
-        if index == 0 {
-            markerBadge(text: "起", color: .green)
-        } else if index == count - 1 {
-            markerBadge(text: "终", color: .red)
-        } else {
-            Circle()
-                .fill(Color.white)
-                .frame(width: 9, height: 9)
-                .overlay(Circle().stroke(Color.black.opacity(0.55), lineWidth: 1.5))
-        }
-    }
-
-    private func markerBadge(text: String, color: Color) -> some View {
-        Text(text)
-            .font(.caption2.bold())
-            .foregroundStyle(.white)
-            .frame(width: 22, height: 22)
-            .background(color, in: Circle())
-            .overlay(Circle().stroke(Color.white, lineWidth: 2))
-            .shadow(radius: 2)
+        cameraCommand = CameraCommand(region: MKCoordinateRegion(
+            center: coord,
+            span: MKCoordinateSpan(latitudeDelta: 1.0, longitudeDelta: 1.0)))
     }
 
     private func legend(color: Color, text: String) -> some View {
@@ -744,7 +633,7 @@ struct RoadDetailView: View {
                     }
                 }
                 Section {
-                    Text("出口按沿线主要城市整理，服务区为代表性服务区、位置按连线推算，加油站以服务区加油站为主，均为示意点位、无精确桩号。线路为主要途经城市连线示意，不是精确路形；里程为规划/公开资料约数，仅供参考，出行请以实际道路与导航为准。")
+                    Text("出口按沿线主要城市整理，服务区为代表性服务区、位置按连线推算，加油站以服务区加油站为主，均为示意点位、无精确桩号。线路走向取 OpenStreetMap 实际几何并转换为国内地图坐标，地图上按路形粗线+编号牌显示；里程为规划/公开资料约数，仅供参考，出行请以实际道路与导航为准。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -766,13 +655,13 @@ struct AboutTab: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("全国公路网 1.1.0") {
+                Section("全国公路网 1.2.0") {
                     LabeledContent("高速公路", value: "\(RoadData.expressways.count) 条")
                     LabeledContent("普通国道", value: "\(RoadData.nationals.count) 条")
                     LabeledContent("高速出口", value: "\(POIData.count(.exit)) 个")
                     LabeledContent("服务区", value: "\(POIData.count(.service)) 个")
                     LabeledContent("加油站", value: "\(POIData.count(.gas)) 个")
-                    Text("地图显示全国高速公路（红色）与普通国道（橙色）走向，可缩放平移；查询里选中一条公路，地图自动定位并高亮全程，标注起止点与途经城市，其余线路淡化；选中高速公路还显示沿线出口、服务区、加油站，图层可分别开关。查询页定位后列附近公路与附近出口/服务区/加油站。")
+                    Text("地图按道路的样子显示全国高速公路（绿线绿牌）与普通国道（红线红牌）：贴合实际路形的粗线带白色描边，线宽随缩放变化，放大到街道级也贴合底图道路，沿线有编号牌；查询里选中一条公路，地图自动定位并高亮全程，标注起止点与途经城市，其余线路淡化；选中高速公路还显示沿线出口、服务区、加油站，图层可分别开关。查询页定位后列附近公路与附近出口/服务区/加油站。")
                 }
                 Section("数据说明") {
                     Text("数据来源：国家高速公路网与普通国道网公开规划编号、线路名称与走向整理。线路走向取 OpenStreetMap 实际几何抽稀（覆盖 \(GeometryData.coveredCount) 条），无数据线路回退城市连线示意；里程为约数。出口按沿线主要城市整理，服务区为代表性服务区、位置按连线推算，加油站以服务区加油站为主，均为示意点位、无精确桩号。仅供参考，不作导航依据。")
