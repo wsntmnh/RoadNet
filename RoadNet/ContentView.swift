@@ -25,33 +25,27 @@ func roadColor(_ road: Road) -> Color {
 
 /// 框住整条线路的地图区域
 func regionFitting(_ road: Road) -> MKCoordinateRegion {
-    let coords = road.overviewSegments.flatMap { $0 }
-    guard let first = coords.first else {
+    guard let b = GeometryData.bounds(for: road) else {
         return MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: 35, longitude: 105),
                                   span: MKCoordinateSpan(latitudeDelta: 30, longitudeDelta: 40))
     }
-    var minLat = first.latitude, maxLat = first.latitude
-    var minLon = first.longitude, maxLon = first.longitude
-    for c in coords {
-        minLat = min(minLat, c.latitude); maxLat = max(maxLat, c.latitude)
-        minLon = min(minLon, c.longitude); maxLon = max(maxLon, c.longitude)
-    }
-    let center = CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2,
-                                        longitude: (minLon + maxLon) / 2)
-    let span = MKCoordinateSpan(latitudeDelta: max(1.2, (maxLat - minLat) * 1.25),
-                                longitudeDelta: max(1.2, (maxLon - minLon) * 1.25))
+    let center = CLLocationCoordinate2D(latitude: (b.minLat + b.maxLat) / 2,
+                                        longitude: (b.minLon + b.maxLon) / 2)
+    let span = MKCoordinateSpan(latitudeDelta: max(1.2, (b.maxLat - b.minLat) * 1.25),
+                                longitudeDelta: max(1.2, (b.maxLon - b.minLon) * 1.25))
     return MKCoordinateRegion(center: center, span: span)
 }
 
 struct ContentView: View {
     @StateObject private var location = LocationManager()
+    @State private var prewarmed = false
     @State private var tab = 0
     @State private var selectedID: String?
     @State private var destination: NavDestination?
 
     var selectedRoad: Road? {
         guard let selectedID else { return nil }
-        return RoadData.all.first { $0.id == selectedID }
+        return RoadData.byCode[selectedID]
     }
 
     var body: some View {
@@ -72,7 +66,17 @@ struct ContentView: View {
                 .tabItem { Label("关于", systemImage: "info.circle") }
                 .tag(2)
         }
-        .onAppear { location.request() }
+        .onAppear {
+            location.request()
+            if !prewarmed {
+                prewarmed = true
+                // 后台预热几何解码与点位生成，地图缩放/查询不再首帧卡顿
+                DispatchQueue.global(qos: .utility).async {
+                    GeometryData.prewarm()
+                    POIData.prewarm()
+                }
+            }
+        }
     }
 }
 
@@ -99,6 +103,9 @@ struct MapTab: View {
     @State private var showNavSearch = false
     @State private var lastReplanAt = Date.distantPast
     @State private var replannedNotice = false
+    // 导航进度只在定位更新时算一次存状态，横幅与卡片共用，不在 body 里重复算
+    @State private var progress: NavProgress?
+    @State private var externalApps: [(name: String, url: URL)] = []
 
     var route: NavRouteInfo? {
         routes.indices.contains(selectedRouteIndex) ? routes[selectedRouteIndex] : routes.first
@@ -106,7 +113,7 @@ struct MapTab: View {
 
     var selectedRoad: Road? {
         guard let selectedID else { return nil }
-        return RoadData.all.first { $0.id == selectedID }
+        return RoadData.byCode[selectedID]
     }
 
     var body: some View {
@@ -188,8 +195,7 @@ struct MapTab: View {
                 .padding(.horizontal, 12)
                 .padding(.top, 8)
 
-                if following, let destination, let route, let coord = location.coordinate {
-                    let progress = NavPlanner.progress(route: route, current: coord)
+                if following, let destination, let progress {
                     followingBanner(destination: destination, progress: progress)
                         .padding(.horizontal, 12)
                         .padding(.top, 196)
@@ -238,11 +244,12 @@ struct MapTab: View {
                 if destination != nil, routes.isEmpty, !planning, location.coordinate != nil {
                     planRoute()
                 }
-                // 应用内导航偏离路线自动重规划（60 秒冷却）
-                if following, !planning, let route, let coord = location.coordinate,
-                   Date().timeIntervalSince(lastReplanAt) > 60 {
-                    let progress = NavPlanner.progress(route: route, current: coord)
-                    if progress.offRouteMeters > 400, !progress.arrived {
+                // 应用内导航进度（定位节流后约每 8 米算一次）+ 偏离自动重规划
+                if following, let route, let coord = location.coordinate {
+                    let current = NavPlanner.progress(route: route, current: coord)
+                    progress = current
+                    if !planning, Date().timeIntervalSince(lastReplanAt) > 60,
+                       current.offRouteMeters > 400, !current.arrived {
                         lastReplanAt = Date()
                         replannedNotice = true
                         planRoute()
@@ -254,6 +261,8 @@ struct MapTab: View {
                 selectedRouteIndex = 0
                 navError = nil
                 following = false
+                progress = nil
+                externalApps = destination.map { NavPlanner.externalApps(destination: $0) } ?? []
                 replannedNotice = false
                 location.setNavigationMode(false)
                 if destination != nil {
@@ -332,6 +341,9 @@ struct MapTab: View {
                     routes = infos
                     selectedRouteIndex = 0
                     planning = false
+                    if following, let info = infos.first, let coord = location.coordinate {
+                        progress = NavPlanner.progress(route: info, current: coord)
+                    }
                     if !following, let info = infos.first {
                         frameRoute(info)
                     }
@@ -365,11 +377,15 @@ struct MapTab: View {
         following = true
         location.request()
         location.setNavigationMode(true)
+        if let route, let coord = location.coordinate {
+            progress = NavPlanner.progress(route: route, current: coord)
+        }
         if routes.isEmpty, !planning { planRoute() }
     }
 
     private func endNavigation() {
         following = false
+        progress = nil
         location.setNavigationMode(false)
         destination = nil
         routes = []
@@ -431,8 +447,7 @@ struct MapTab: View {
                 Text(routes.isEmpty ? "正在规划驾车路线…" : "正在重新规划路线…")
                     .font(.subheadline).foregroundStyle(.secondary)
             } else if let route {
-                if following, let coord = location.coordinate {
-                    let progress = NavPlanner.progress(route: route, current: coord)
+                if following, let progress {
                     let arrival = Date().addingTimeInterval(Double(progress.remainingMinutes) * 60)
                     Text(progress.arrived
                          ? "已到达目的地附近"
@@ -453,6 +468,9 @@ struct MapTab: View {
                                 Button {
                                     selectedRouteIndex = index
                                     frameRoute(option)
+                                    if following, let coord = location.coordinate {
+                                        progress = NavPlanner.progress(route: option, current: coord)
+                                    }
                                 } label: {
                                     VStack(spacing: 1) {
                                         Text("路线\(index + 1)").font(.caption.bold())
@@ -507,7 +525,7 @@ struct MapTab: View {
                     Button("系统地图导航") {
                         NavPlanner.openInSystemMaps(destination: destination)
                     }
-                    ForEach(NavPlanner.externalApps(destination: destination), id: \.name) { app in
+                    ForEach(externalApps, id: \.name) { app in
                         Button(app.name) { NavPlanner.openExternal(app.url) }
                     }
                     if route != nil {
@@ -592,8 +610,8 @@ struct MapTab: View {
                 .font(.caption)
                 .lineLimit(2)
             if road.type == .expressway {
-                let pois = POIData.pois(for: road)
-                Text("沿线：出口 \(pois.filter { $0.kind == .exit }.count) · 服务区 \(pois.filter { $0.kind == .service }.count) · 加油站 \(pois.filter { $0.kind == .gas }.count)（示意点位）")
+                let counts = POIData.counts(for: road)
+                Text("沿线：出口 \(counts[.exit] ?? 0) · 服务区 \(counts[.service] ?? 0) · 加油站 \(counts[.gas] ?? 0)（示意点位）")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -647,28 +665,16 @@ struct SearchTab: View {
     var onNavigate: (NavDestination) -> Void
     @State private var query = ""
     @State private var filter: RoadFilter = .all
+    // 1.4.0 性能：查询/附近结果存状态、输入防抖、定位移动约 2 公里才重算附近，
+    // 不再每次界面重算（定位更新）都全量过滤与算距离。
+    @State private var results: [Road] = RoadData.all
+    @State private var nearby: [(road: Road, km: Double)] = []
+    @State private var nearbyPOIs: [(poi: RoadPOI, km: Double)] = []
 
-    var results: [Road] {
-        let q = query.trimmingCharacters(in: .whitespaces).lowercased()
-        return RoadData.all.filter { road in
-            guard filter.includes(road) else { return false }
-            if q.isEmpty { return true }
-            return road.searchText.contains(q)
-        }
-    }
-
-    var nearby: [Road] {
-        guard let coord = location.coordinate, query.isEmpty else { return [] }
-        return RoadData.all
-            .map { ($0, distanceKm(from: coord, to: $0)) }
-            .sorted { $0.1 < $1.1 }
-            .prefix(5)
-            .map(\.0)
-    }
-
-    var nearbyPOIs: [(poi: RoadPOI, km: Double)] {
-        guard let coord = location.coordinate, query.isEmpty else { return [] }
-        return POIData.nearby(from: coord, limit: 8)
+    private var searchKey: String { query + "|" + filter.rawValue }
+    private var nearbyKey: String {
+        guard query.isEmpty, let coord = location.coordinate else { return "none" }
+        return "\(Int(coord.latitude * 50))|\(Int(coord.longitude * 50))"
     }
 
     var body: some View {
@@ -676,8 +682,8 @@ struct SearchTab: View {
             List {
                 if !nearby.isEmpty {
                     Section("附近公路") {
-                        ForEach(nearby) { road in
-                            roadRow(road, subtitle: nearbySubtitle(road))
+                        ForEach(nearby, id: \.road.id) { item in
+                            roadRow(item.road, subtitle: String(format: "距您约 %.0f 公里", item.km))
                         }
                     }
                 }
@@ -685,7 +691,7 @@ struct SearchTab: View {
                     Section("附近出口 / 服务区 / 加油站") {
                         ForEach(nearbyPOIs, id: \.poi.id) { item in
                             Button {
-                                if let road = RoadData.all.first(where: { $0.code == item.poi.roadCode }) {
+                                if let road = RoadData.byCode[item.poi.roadCode] {
                                     onSelect(road)
                                 }
                             } label: {
@@ -738,6 +744,30 @@ struct SearchTab: View {
             }
             .navigationTitle("公路查询")
             .searchable(text: $query, prompt: "编号 / 名称 / 城市，如 G2、京沪、郑州")
+            .task(id: searchKey) {
+                if !query.isEmpty {
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                    if Task.isCancelled { return }
+                }
+                let q = query.trimmingCharacters(in: .whitespaces).lowercased()
+                results = RoadData.all.filter { road in
+                    guard filter.includes(road) else { return false }
+                    return q.isEmpty || road.searchText.contains(q)
+                }
+            }
+            .task(id: nearbyKey) {
+                guard query.isEmpty, let coord = location.coordinate else {
+                    nearby = []
+                    nearbyPOIs = []
+                    return
+                }
+                nearby = RoadData.all
+                    .map { (road: $0, km: distanceKm(from: coord, to: $0)) }
+                    .sorted { $0.km < $1.km }
+                    .prefix(5)
+                    .map { $0 }
+                nearbyPOIs = POIData.nearby(from: coord, limit: 8)
+            }
             .safeAreaInset(edge: .top) {
                 Picker("类型", selection: $filter) {
                     ForEach(RoadFilter.allCases) { f in
@@ -750,12 +780,6 @@ struct SearchTab: View {
                 .background(.bar)
             }
         }
-    }
-
-    private func nearbySubtitle(_ road: Road) -> String? {
-        guard let coord = location.coordinate else { return nil }
-        let d = distanceKm(from: coord, to: road)
-        return String(format: "距您约 %.0f 公里", d)
     }
 
     private func roadRow(_ road: Road, subtitle: String?) -> some View {
@@ -873,7 +897,7 @@ struct AboutTab: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("全国公路网 1.3.0") {
+                Section("全国公路网 1.4.0") {
                     LabeledContent("高速公路", value: "\(RoadData.expressways.count) 条")
                     LabeledContent("普通国道", value: "\(RoadData.nationals.count) 条")
                     LabeledContent("高速出口", value: "\(POIData.count(.exit)) 个")
@@ -904,14 +928,12 @@ struct DestinationSearchView: View {
     @State private var query = ""
     @State private var places: [NavDestination] = []
     @State private var searching = false
+    @State private var builtIn: [NavDestination] = []
+    @State private var nearbyPOIs: [(poi: RoadPOI, km: Double)] = []
 
-    var builtIn: [NavDestination] {
-        NavPlanner.searchBuiltIn(query: query)
-    }
-
-    var nearbyPOIs: [(poi: RoadPOI, km: Double)] {
-        guard let coord = location.coordinate else { return [] }
-        return POIData.nearby(from: coord, limit: 8)
+    private var nearbyKey: String {
+        guard let coord = location.coordinate else { return "none" }
+        return "\(Int(coord.latitude * 50))|\(Int(coord.longitude * 50))"
     }
 
     var body: some View {
@@ -976,16 +998,21 @@ struct DestinationSearchView: View {
                     Button("取消") { dismiss() }
                 }
             }
+            .task(id: nearbyKey) {
+                nearbyPOIs = location.coordinate.map { POIData.nearby(from: $0, limit: 8) } ?? []
+            }
             .task(id: query) {
                 let q = query.trimmingCharacters(in: .whitespaces)
                 guard !q.isEmpty else {
                     places = []
+                    builtIn = []
                     searching = false
                     return
                 }
                 searching = true
-                try? await Task.sleep(nanoseconds: 450_000_000)
+                try? await Task.sleep(nanoseconds: 350_000_000)
                 if Task.isCancelled { return }
+                builtIn = NavPlanner.searchBuiltIn(query: q)
                 let found = await NavPlanner.searchPlaces(query: q, near: location.coordinate)
                 if !Task.isCancelled {
                     places = found
