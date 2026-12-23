@@ -28,13 +28,21 @@ struct Road: Identifiable, Hashable {
     var startName: String { cities.first?.name ?? "" }
     var endName: String { cities.last?.name ?? "" }
     var coordinates: [CLLocationCoordinate2D] { cities.map(\.coordinate) }
-    var searchText: String {
-        (code + name + type.rawValue + cities.map(\.name).joined(separator: " ")).lowercased()
-    }
+    var searchText: String { RoadData.searchTextByCode[code] ?? code.lowercased() }
 }
 
 enum RoadData {
     static let all: [Road] = expressways + nationals
+    /// 按编号查线路（避免每次界面重算都线性扫描）
+    static let byCode: [String: Road] = Dictionary(uniqueKeysWithValues: all.map { ($0.code, $0) })
+    /// 搜索文本只拼一次并缓存
+    static let searchTextByCode: [String: String] = Dictionary(uniqueKeysWithValues: all.map { road in
+        (road.code, (road.code + road.name + road.type.rawValue
+                     + road.cities.map(\.name).joined(separator: " ")).lowercased())
+    })
+    /// 途经城市索引（导航目的地搜索用，只建一次）
+    static let cityIndex: [(lowerName: String, city: RoadCity, road: Road)] =
+        all.flatMap { road in road.cities.map { ($0.name.lowercased(), $0, road) } }
     static let expressways: [Road] = [
         Road(code: "G1", name: "京哈高速", type: .expressway, lengthKm: 1200, cities: [RoadCity(name: "北京", latitude: 39.90, longitude: 116.40), RoadCity(name: "唐山", latitude: 39.63, longitude: 118.18), RoadCity(name: "秦皇岛", latitude: 39.94, longitude: 119.60), RoadCity(name: "葫芦岛", latitude: 40.71, longitude: 120.84), RoadCity(name: "锦州", latitude: 41.10, longitude: 121.13), RoadCity(name: "沈阳", latitude: 41.80, longitude: 123.43), RoadCity(name: "四平", latitude: 43.17, longitude: 124.35), RoadCity(name: "长春", latitude: 43.89, longitude: 125.32), RoadCity(name: "哈尔滨", latitude: 45.80, longitude: 126.53)]),
         Road(code: "G2", name: "京沪高速", type: .expressway, lengthKm: 1212, cities: [RoadCity(name: "北京", latitude: 39.90, longitude: 116.40), RoadCity(name: "天津", latitude: 39.13, longitude: 117.20), RoadCity(name: "沧州", latitude: 38.31, longitude: 116.84), RoadCity(name: "德州", latitude: 37.45, longitude: 116.31), RoadCity(name: "济南", latitude: 36.65, longitude: 117.12), RoadCity(name: "泰安", latitude: 36.20, longitude: 117.09), RoadCity(name: "临沂", latitude: 35.10, longitude: 118.36), RoadCity(name: "淮安", latitude: 33.61, longitude: 119.02), RoadCity(name: "扬州", latitude: 32.39, longitude: 119.41), RoadCity(name: "无锡", latitude: 31.49, longitude: 120.31), RoadCity(name: "苏州", latitude: 31.30, longitude: 120.59), RoadCity(name: "上海", latitude: 31.23, longitude: 121.47)]),
