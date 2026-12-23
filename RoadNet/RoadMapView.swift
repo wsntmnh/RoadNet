@@ -140,6 +140,12 @@ struct RoadMapView: UIViewRepresentable {
             }
         }
         if following, map.userTrackingMode != .followWithHeading {
+            // 开始导航：先放大到街道级再跟随朝向
+            if let user = map.userLocation.location {
+                map.setRegion(MKCoordinateRegion(center: user.coordinate,
+                                                 span: MKCoordinateSpan(latitudeDelta: 0.03, longitudeDelta: 0.03)),
+                              animated: true)
+            }
             map.setUserTrackingMode(.followWithHeading, animated: true)
         } else if !following, map.userTrackingMode == .followWithHeading {
             map.setUserTrackingMode(.none, animated: false)
@@ -167,7 +173,8 @@ struct RoadMapView: UIViewRepresentable {
              parent.showServices ? "1" : "0",
              parent.showGas ? "1" : "0",
              parent.destination?.id ?? "-",
-             parent.route.map { "\($0.distanceKm)-\($0.coordinates.count)" } ?? "-"]
+             parent.route.map { $0.id.uuidString } ?? "-",
+             parent.following ? "F" : "-"]
                 .joined(separator: "|")
         }
 
@@ -294,8 +301,9 @@ struct RoadMapView: UIViewRepresentable {
             overlays += selectedCasings
             overlays += selectedFills
             if let route = parent.route, route.coordinates.count >= 2 {
-                overlays.append(RoadOverlay(segments: [route.coordinates], stroke: .white, width: 9.5, alpha: 1))
-                overlays.append(RoadOverlay(segments: [route.coordinates], stroke: .systemBlue, width: 6, alpha: 1))
+                let routeWidth: CGFloat = parent.following ? 9 : 6
+                overlays.append(RoadOverlay(segments: [route.coordinates], stroke: .white, width: routeWidth + 3.5, alpha: 1))
+                overlays.append(RoadOverlay(segments: [route.coordinates], stroke: .systemBlue, width: routeWidth, alpha: 1))
             }
 
             map.removeOverlays(map.overlays)
