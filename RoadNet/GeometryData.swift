@@ -528,6 +528,9 @@ enum GeometryData {
         return roadBoundsCache[key]
     }
 
+    /// 该路几何是否已解码进缓存（1.5.0 按需加载判断，默认不显示时不解码）
+    static func isLoaded(_ road: Road) -> Bool { cachedDetail(road.code) != nil }
+
     /// 后台预热：解码全部几何并派生总览/省级线与包围盒，之后地图重绘只查缓存。
     static func prewarm() {
         for road in RoadData.all {
