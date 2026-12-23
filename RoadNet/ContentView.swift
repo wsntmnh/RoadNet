@@ -110,53 +110,7 @@ struct MapTab: View {
         NavigationStack {
             ZStack(alignment: .top) {
                 MapReader { proxy in
-                Map(position: $position) {
-                    // 未选中/其余线路（选中时淡化）
-                    ForEach(visibleRoads.filter { $0.id != selectedID }) { road in
-                        ForEach(Array(road.overviewSegments.enumerated()), id: \.offset) { _, segment in
-                            MapPolyline(coordinates: segment)
-                                .stroke(roadColor(road).opacity(selectedID == nil ? 0.75 : 0.13),
-                                        lineWidth: selectedID == nil ? 2.5 : 1.5)
-                        }
-                    }
-                    // 选中线路高亮
-                    if let road = selectedRoad, !road.displaySegments.isEmpty {
-                        ForEach(Array(road.displaySegments.enumerated()), id: \.offset) { _, segment in
-                            MapPolyline(coordinates: segment)
-                                .stroke(Color.white, lineWidth: 8)
-                        }
-                        ForEach(Array(road.displaySegments.enumerated()), id: \.offset) { _, segment in
-                            MapPolyline(coordinates: segment)
-                                .stroke(roadColor(road), lineWidth: 5)
-                        }
-                        // 途经城市标注
-                        ForEach(Array(road.cities.enumerated()), id: \.offset) { index, city in
-                            Annotation(city.name, coordinate: city.coordinate) {
-                                cityMarker(index: index, count: road.cities.count)
-                            }
-                        }
-                    } else if let road = selectedRoad, let city = road.cities.first {
-                        Annotation(city.name, coordinate: city.coordinate) {
-                            cityMarker(index: 0, count: 1)
-                        }
-                    }
-                    // 选中高速沿线出口 / 服务区 / 加油站（图层可开关）
-                    if let road = selectedRoad, road.type == .expressway {
-                        ForEach(visiblePOIs(road)) { poi in
-                            Marker(poi.name, systemImage: poi.kind.systemImage, coordinate: poi.coordinate)
-                                .tint(poi.kind.color)
-                        }
-                    }
-                    if let route {
-                        MapPolyline(coordinates: route.coordinates)
-                            .stroke(Color.blue, lineWidth: 6)
-                    }
-                    if let destination {
-                        Marker(destination.name, systemImage: "flag.checkered", coordinate: destination.coordinate)
-                            .tint(.purple)
-                    }
-                    UserAnnotation()
-                }
+                Map(position: $position) { mapContent }
                 .onTapGesture { point in
                     guard pickingDestination,
                           let coord = proxy.convert(point, from: .local) else { return }
@@ -307,6 +261,68 @@ struct MapTab: View {
                     }
                 }
             }
+        }
+    }
+
+    @MapContentBuilder
+    private var mapContent: some MapContent {
+        roadsContent
+        selectedContent
+        poiContent
+        routeContent
+        UserAnnotation()
+    }
+
+    @MapContentBuilder
+    private var roadsContent: some MapContent {
+        ForEach(visibleRoads.filter { $0.id != selectedID }) { road in
+            ForEach(Array(road.overviewSegments.enumerated()), id: \.offset) { _, segment in
+                MapPolyline(coordinates: segment)
+                    .stroke(roadColor(road).opacity(selectedID == nil ? 0.75 : 0.13),
+                            lineWidth: selectedID == nil ? 2.5 : 1.5)
+            }
+        }
+    }
+
+    @MapContentBuilder
+    private var selectedContent: some MapContent {
+        if let road = selectedRoad, !road.displaySegments.isEmpty {
+            ForEach(Array(road.displaySegments.enumerated()), id: \.offset) { _, segment in
+                MapPolyline(coordinates: segment).stroke(Color.white, lineWidth: 8)
+            }
+            ForEach(Array(road.displaySegments.enumerated()), id: \.offset) { _, segment in
+                MapPolyline(coordinates: segment).stroke(roadColor(road), lineWidth: 5)
+            }
+            ForEach(Array(road.cities.enumerated()), id: \.offset) { index, city in
+                Annotation(city.name, coordinate: city.coordinate) {
+                    cityMarker(index: index, count: road.cities.count)
+                }
+            }
+        } else if let road = selectedRoad, let city = road.cities.first {
+            Annotation(city.name, coordinate: city.coordinate) {
+                cityMarker(index: 0, count: 1)
+            }
+        }
+    }
+
+    @MapContentBuilder
+    private var poiContent: some MapContent {
+        if let road = selectedRoad, road.type == .expressway {
+            ForEach(visiblePOIs(road)) { poi in
+                Marker(poi.name, systemImage: poi.kind.systemImage, coordinate: poi.coordinate)
+                    .tint(poi.kind.color)
+            }
+        }
+    }
+
+    @MapContentBuilder
+    private var routeContent: some MapContent {
+        if let route {
+            MapPolyline(coordinates: route.coordinates).stroke(Color.blue, lineWidth: 6)
+        }
+        if let destination {
+            Marker(destination.name, systemImage: "flag.checkered", coordinate: destination.coordinate)
+                .tint(.purple)
         }
     }
 
