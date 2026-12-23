@@ -47,13 +47,32 @@ enum POIData {
     /// 全部高速沿线点位（出口 + 服务区 + 服务区加油站）
     static let all: [RoadPOI] = RoadData.expressways.flatMap { pois(for: $0) }
 
+    private static let cacheLock = NSLock()
     private static var cache: [String: [RoadPOI]] = [:]
+    private static var countsCache: [String: [POIKind: Int]] = [:]
+
+    /// 后台预热全部点位（生成含吸附到实际走向，勿在主线程首帧做）
+    static func prewarm() {
+        _ = all
+        _ = countsByKind
+    }
 
     static func pois(for road: Road) -> [RoadPOI] {
-        if let hit = cache[road.code] { return hit }
+        cacheLock.lock(); let hit = cache[road.code]; cacheLock.unlock()
+        if let hit { return hit }
         let made = makePOIs(for: road)
-        cache[road.code] = made
+        cacheLock.lock(); cache[road.code] = made; cacheLock.unlock()
         return made
+    }
+
+    /// 一条线路各类型点位数量（缓存，选中卡片重绘不再反复 filter）
+    static func counts(for road: Road) -> [POIKind: Int] {
+        cacheLock.lock(); let hit = countsCache[road.code]; cacheLock.unlock()
+        if let hit { return hit }
+        var counts: [POIKind: Int] = [:]
+        for poi in pois(for: road) { counts[poi.kind, default: 0] += 1 }
+        cacheLock.lock(); countsCache[road.code] = counts; cacheLock.unlock()
+        return counts
     }
 
     private static func makePOIs(for road: Road) -> [RoadPOI] {
@@ -131,16 +150,40 @@ enum POIData {
         pois(for: road).filter { $0.kind == kind }
     }
 
+    private static let countsByKind: [POIKind: Int] = {
+        var counts: [POIKind: Int] = [:]
+        for poi in all { counts[poi.kind, default: 0] += 1 }
+        return counts
+    }()
+
     static func count(_ kind: POIKind) -> Int {
-        all.filter { $0.kind == kind }.count
+        countsByKind[kind] ?? 0
     }
 
-    /// 定位附近点位（按距离排序）
+    /// 点位搜索索引（小写文本只拼一次）
+    private static let searchIndex: [(poi: RoadPOI, text: String)] =
+        all.map { ($0, ($0.name + " " + $0.nearCity).lowercased()) }
+
+    static func search(query: String, limit: Int = 20) -> [RoadPOI] {
+        var result: [RoadPOI] = []
+        for entry in searchIndex where entry.text.contains(query) {
+            result.append(entry.poi)
+            if result.count >= limit { break }
+        }
+        return result
+    }
+
+    /// 定位附近点位（按距离排序，平面近似足够排序与约数显示）
     static func nearby(from coord: CLLocationCoordinate2D, limit: Int = 8) -> [(poi: RoadPOI, km: Double)] {
-        all.map { ($0, haversineKm(coord, $0.coordinate)) }
-            .sorted { $0.1 < $1.1 }
-            .prefix(limit)
-            .map { (poi: $0.0, km: $0.1) }
+        let kx = 111.32 * cos(coord.latitude * .pi / 180)
+        return all.map { poi -> (RoadPOI, Double) in
+            let dLat = (poi.latitude - coord.latitude) * 110.57
+            let dLon = (poi.longitude - coord.longitude) * kx
+            return (poi, hypot(dLat, dLon))
+        }
+        .sorted { $0.1 < $1.1 }
+        .prefix(limit)
+        .map { (poi: $0.0, km: $0.1) }
     }
 }
 
